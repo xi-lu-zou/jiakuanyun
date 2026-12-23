@@ -208,7 +208,6 @@ def build_mihomo(selected, config):
                 "ping": 10, "ping-restart": 60,
             }
             if "cert" in ovpn["blocks"] and "key" in ovpn["blocks"]:
-                proxy.pop("username"); proxy.pop("password")
                 proxy["cert"] = ovpn["blocks"]["cert"]
                 proxy["key"] = ovpn["blocks"]["key"]
             for tag in ("tls-auth", "tls-crypt", "tls-crypt-v2"):
@@ -298,6 +297,8 @@ def curl_via_socks(port, url, timeout=25):
 def verify_country(cc, index, port=None):
     result = {"ok": False, "checked_at": int(time.time())}
     try:
+        if port:
+            raise RuntimeError("candidate check")
         delay = controller(
             f"/group/HOME-{cc}/delay?url=" +
             urllib.parse.quote("https://www.gstatic.com/generate_204", safe="") +
