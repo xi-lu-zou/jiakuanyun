@@ -198,6 +198,10 @@ for i,cc in enumerate(countries):
     routes.append(f"""    @ws_{cc.lower()} path /ws/{cc.lower()} /ws/{cc.lower()}/*
     handle @ws_{cc.lower()} {{
         reverse_proxy core:{21000+i}
+    }}
+    @ws_{cc.lower()}2 path /ws/{cc.lower()}2 /ws/{cc.lower()}2/*
+    handle @ws_{cc.lower()}2 {{
+        reverse_proxy core:{24000+i}
     }}""")
 body='\n'.join(routes)+"""
     handle {

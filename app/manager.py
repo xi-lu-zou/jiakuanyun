@@ -258,6 +258,23 @@ def build_mihomo(selected, config):
                 "port": 23000 + idx * 10 + n, "proxy": name, "udp": True,
                 "users": [{"username": "verify", "password": config["controller_secret"]}],
             })
+        if len(names) >= 2:
+            group2 = f"HOME-{cc}2"
+            groups.append({
+                "name": group2, "type": "fallback", "proxies": names[1:] + names[:1],
+                "url": "https://www.gstatic.com/generate_204", "interval": 10,
+            })
+            listeners.append({
+                "name": f"in-{cc.lower()}2", "type": "vless", "listen": "0.0.0.0",
+                "port": 24000 + idx, "proxy": group2, "ws-path": f"/ws/{cc.lower()}2",
+                "allow-insecure": True,
+                "users": [{"username": cc.lower() + "2", "uuid": config["uuid"]}],
+            })
+            listeners.append({
+                "name": f"verify-{cc.lower()}2", "type": "socks", "listen": "0.0.0.0",
+                "port": 25000 + idx, "proxy": group2, "udp": True,
+                "users": [{"username": "verify", "password": config["controller_secret"]}],
+            })
         meta[cc] = country_meta
     doc = {
         "mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "warning",
@@ -432,30 +449,41 @@ def public_base(config):
     return f"{scheme}://{host}:{port}"
 
 
-def node_name(cc):
-    return f"{FLAG.get(cc, '')} {COUNTRY_NAMES.get(cc, cc)}家宽".strip()
+def node_name(cc, suffix=""):
+    return f"{FLAG.get(cc, '')} {COUNTRY_NAMES.get(cc, cc)}家宽{suffix}".strip()
 
 
-def vless_link(cc, config):
-    q = {"encryption": "none", "type": "ws", "path": f"/ws/{cc.lower()}"}
+def subscription_nodes(config):
+    state = load_json(STATE_PATH, {})
+    nodes = []
+    for cc in config["countries"]:
+        nodes.append((cc, ""))
+        gateways = ((state.get("countries") or {}).get(cc) or {}).get("gateways") or []
+        if len(gateways) >= 2 and ((gateways[1].get("verification") or {}).get("ok")):
+            nodes.append((cc, "2"))
+    return nodes
+
+
+def vless_link(cc, config, suffix=""):
+    q = {"encryption": "none", "type": "ws", "path": f"/ws/{cc.lower()}{suffix}"}
     if config["public_scheme"] == "https":
         q.update({"security": "tls", "sni": config["public_host"], "host": config["public_host"]})
     else:
         q["security"] = "none"
     return (f"vless://{config['uuid']}@{config['public_host']}:{config['public_port']}?"
-            + urllib.parse.urlencode(q) + "#" + urllib.parse.quote(node_name(cc)))
+            + urllib.parse.urlencode(q) + "#" + urllib.parse.quote(node_name(cc, suffix)))
 
 
 def clash_yaml(config):
     lines = ["mixed-port: 7890", "allow-lan: false", "mode: rule", "proxies:"]
     names = []
-    for cc in config["countries"]:
-        name = node_name(cc); names.append(name)
+    for cc, suffix in subscription_nodes(config):
+        name = node_name(cc, suffix); names.append(name)
         lines += [f"  - name: {json.dumps(name, ensure_ascii=False)}", "    type: vless",
                   f"    server: {config['public_host']}", f"    port: {config['public_port']}",
                   f"    uuid: {config['uuid']}", "    udp: true",
                   f"    tls: {'true' if config['public_scheme'] == 'https' else 'false'}",
-                  "    network: ws", "    ws-opts:", f"      path: /ws/{cc.lower()}"]
+                  "    network: ws", "    ws-opts:", f"      path: /ws/{cc.lower()}{suffix}"]
         if config["public_scheme"] == "https":
             lines += ["      headers:", f"        Host: {config['public_host']}"]
     lines += ["proxy-groups:", "  - name: 家宽云", "    type: select", "    proxies:"]
@@ -566,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             return self.send_body(json.dumps(state, ensure_ascii=False), content_type="application/json")
         if path == "/sub/" + config["sub_token"]:
-            links = "\n".join(vless_link(cc, config) for cc in config["countries"])
+            links = "\n".join(vless_link(cc, config, suffix) for cc, suffix in subscription_nodes(config))
             return self.send_body(base64.b64encode(links.encode()).decode(),
                                   content_type="text/plain; charset=utf-8")
         if path == "/clash/" + config["sub_token"]:
