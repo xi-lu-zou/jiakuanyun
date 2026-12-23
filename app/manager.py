@@ -457,8 +457,10 @@ def subscription_nodes(config):
     state = load_json(STATE_PATH, {})
     nodes = []
     for cc in config["countries"]:
-        nodes.append((cc, ""))
         gateways = ((state.get("countries") or {}).get(cc) or {}).get("gateways") or []
+        if state.get("countries") and not gateways:
+            continue
+        nodes.append((cc, ""))
         if len(gateways) >= 2 and ((gateways[1].get("verification") or {}).get("ok")):
             nodes.append((cc, "2"))
     return nodes
