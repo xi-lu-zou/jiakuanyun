@@ -1,0 +1,11 @@
+FROM metacubex/mihomo:latest AS mihomo
+FROM python:3.12-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates tzdata \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=mihomo /mihomo /usr/local/bin/mihomo
+WORKDIR /app
+COPY manager.py /app/manager.py
+ENV DATA_DIR=/data TZ=Asia/Shanghai PYTHONUNBUFFERED=1
+EXPOSE 8080
+CMD ["python3", "/app/manager.py"]

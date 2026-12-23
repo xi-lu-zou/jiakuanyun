@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Jiakuanyun manager: discover volunteer residential exits, generate Mihomo
+configuration, serve the dashboard and fixed subscriptions.
+
+Only Python's standard library is used.  Secrets live in /data/config.json,
+which is created by install.sh and is never part of the public repository.
+"""
+import base64
+import csv
+import hashlib
+import hmac
+import html
+import io
+import json
+import os
+import re
+import secrets
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+DATA = Path(os.environ.get("DATA_DIR", "/data"))
+CONFIG_PATH = DATA / "config.json"
+STATE_PATH = DATA / "state.json"
+MIHOMO_PATH = DATA / "mihomo.yaml"
+CANDIDATE_PATH = DATA / "mihomo.candidate.yaml"
+VPN_GATE_URL = "https://www.vpngate.net/api/iphone/"
+COUNTRY_NAMES = {
+    "JP": "日本", "KR": "韩国", "US": "美国", "TW": "台湾", "HK": "香港",
+    "SG": "新加坡", "TH": "泰国", "VN": "越南", "CA": "加拿大", "GB": "英国",
+    "DE": "德国", "AU": "澳大利亚", "RU": "俄罗斯", "UA": "乌克兰",
+    "AR": "阿根廷", "MX": "墨西哥", "BR": "巴西", "IN": "印度",
+    "ID": "印度尼西亚", "MY": "马来西亚", "PH": "菲律宾", "NL": "荷兰",
+    "FR": "法国", "IT": "意大利", "ES": "西班牙", "PL": "波兰",
+    "TR": "土耳其", "AE": "阿联酋", "EC": "厄瓜多尔", "HU": "匈牙利",
+    "LV": "拉脱维亚", "GE": "格鲁吉亚",
+}
+FLAG = {cc: "".join(chr(127397 + ord(c)) for c in cc) for cc in COUNTRY_NAMES}
+refresh_lock = threading.Lock()
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def cfg():
+    c = load_json(CONFIG_PATH, {})
+    c.setdefault("public_host", "127.0.0.1")
+    c.setdefault("public_scheme", "http")
+    c.setdefault("public_port", 80)
+    c.setdefault("countries", ["JP", "KR", "US", "TH", "VN"])
+    c.setdefault("per_country", 4)
+    c.setdefault("refresh_minutes", 45)
+    c.setdefault("uuid", "00000000-0000-4000-8000-000000000000")
+    c.setdefault("sub_token", "change-me")
+    c.setdefault("controller_secret", "change-me")
+    c.setdefault("admin_password_hash", "")
+    return c
+
+
+def http_get(url, timeout=30, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "jiakuanyun/1.0", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def parse_ovpn(text):
+    blocks = {}
+    for tag in ("ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"):
+        m = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", text, re.S | re.I)
+        if m:
+            blocks[tag] = m.group(1).strip() + "\n"
+    opts = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        parts = line.split()
+        if parts:
+            opts.setdefault(parts[0].lower(), []).append(parts[1:])
+    remote = (opts.get("remote") or [[None, "1194"]])[0]
+    proto = ((opts.get("proto") or [["udp"]])[0][0]).lower()
+    proto = "tcp" if proto.startswith("tcp") else "udp"
+    cipher = (opts.get("cipher") or [[None]])[0][0]
+    data_ciphers = (opts.get("data-ciphers") or [[None]])[0][0]
+    auth = (opts.get("auth") or [[None]])[0][0]
+    comp = (opts.get("comp-lzo") or [[None]])[0]
+    key_direction = (opts.get("key-direction") or [[None]])[0][0]
+    return {
+        "server": remote[0], "port": int(remote[1]) if len(remote) > 1 else 1194,
+        "proto": proto, "cipher": cipher,
+        "data_ciphers": [x for x in (data_ciphers or "").split(":") if x],
+        "auth": auth, "comp_lzo": comp[0] if comp else None,
+        "key_direction": int(key_direction) if key_direction and key_direction.isdigit() else None,
+        "blocks": blocks,
+    }
+
+
+def fetch_gateways():
+    raw = http_get(VPN_GATE_URL, timeout=45).decode("utf-8", "ignore")
+    lines = []
+    for line in raw.splitlines():
+        if not line or line.startswith("*"):
+            continue
+        lines.append(line[1:] if line.startswith("#") else line)
+    rows = list(csv.DictReader(io.StringIO("\n".join(lines))))
+    if len(rows) < 5:
+        raise RuntimeError(f"VPN Gate returned only {len(rows)} rows")
+    return rows
+
+
+def safe_num(value, default=0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def gateway_rank(row):
+    def num(key):
+        try:
+            return float(row.get(key) or 0)
+        except ValueError:
+            return 0
+    score = num("Score")
+    ping = num("Ping") or 999
+    speed = num("Speed")
+    sessions = num("NumVpnSessions")
+    operator = (row.get("Operator") or "").lower()
+    penalty = 1.0
+    if any(x in operator for x in ("academic", "university", "college", "school")):
+        penalty *= 0.25
+    if sessions > 80:
+        penalty *= 0.55
+    elif sessions > 40:
+        penalty *= 0.8
+    return (score * penalty) + min(speed / 1000, 500000) - ping * 3000
+
+
+def select_gateways(rows, countries, per_country):
+    selected = {}
+    for cc in countries:
+        candidates = [r for r in rows if (r.get("CountryShort") or "").upper() == cc]
+        candidates.sort(key=gateway_rank, reverse=True)
+        picked, subnets, seen = [], set(), set()
+        # First pass: one per /24 for diversity. Second pass fills if needed.
+        for diversity in (True, False):
+            for row in candidates:
+                if row in picked:
+                    continue
+                subnet = ".".join((row.get("IP") or "").split(".")[:3])
+                if diversity and subnet in subnets:
+                    continue
+                try:
+                    ovpn = parse_ovpn(base64.b64decode(row["OpenVPN_ConfigData_Base64"]).decode("utf-8", "ignore"))
+                except Exception:
+                    continue
+                if not ovpn["server"] or "ca" not in ovpn["blocks"]:
+                    continue
+                identity = (row.get("IP"), ovpn["server"], ovpn["port"], ovpn["proto"])
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                item = dict(row)
+                item["_ovpn"] = ovpn
+                picked.append(item)
+                subnets.add(subnet)
+                if len(picked) >= per_country:
+                    break
+            if len(picked) >= per_country:
+                break
+        selected[cc] = picked
+    return selected
+
+
+def build_mihomo(selected, config):
+    proxies, groups, listeners, meta = [], [], [], {}
+    for idx, cc in enumerate(config["countries"]):
+        names = []
+        country_meta = []
+        for n, row in enumerate(selected.get(cc, []), 1):
+            ovpn = row["_ovpn"]
+            name = f"{cc}-{n}-{row.get('IP')}"
+            proxy = {
+                "name": name, "type": "openvpn", "server": ovpn["server"],
+                "port": ovpn["port"], "proto": ovpn["proto"], "udp": True,
+                "username": "vpn", "password": "vpn",
+                "ca": ovpn["blocks"]["ca"], "remote-dns-resolve": True,
+                "dns": ["1.1.1.1", "8.8.8.8"], "handshake-timeout": 25,
+                "ping": 10, "ping-restart": 60,
+            }
+            if "cert" in ovpn["blocks"] and "key" in ovpn["blocks"]:
+                proxy.pop("username"); proxy.pop("password")
+                proxy["cert"] = ovpn["blocks"]["cert"]
+                proxy["key"] = ovpn["blocks"]["key"]
+            for tag in ("tls-auth", "tls-crypt", "tls-crypt-v2"):
+                if tag in ovpn["blocks"]:
+                    proxy[tag] = ovpn["blocks"][tag]
+                    break
+            if ovpn["cipher"]:
+                proxy["cipher"] = ovpn["cipher"]
+            if ovpn["data_ciphers"]:
+                proxy["data-ciphers"] = ovpn["data_ciphers"]
+            if ovpn["auth"]:
+                proxy["auth"] = ovpn["auth"]
+            if ovpn["comp_lzo"] in ("yes", "no", "adaptive"):
+                proxy["comp-lzo"] = ovpn["comp_lzo"]
+            if ovpn["key_direction"] is not None:
+                proxy["key-direction"] = ovpn["key_direction"]
+            proxies.append(proxy)
+            names.append(name)
+            country_meta.append({
+                "name": name, "ip": row.get("IP"), "operator": row.get("Operator") or "",
+                "score": int(safe_num(row.get("Score"))),
+                "ping_ms": int(safe_num(row.get("Ping"))),
+                "speed_mbps": round(safe_num(row.get("Speed")) / 1_000_000, 1),
+                "sessions": int(safe_num(row.get("NumVpnSessions"))),
+            })
+        group = f"HOME-{cc}"
+        if names:
+            groups.append({
+                "name": group, "type": "fallback", "proxies": names,
+                "url": "https://www.gstatic.com/generate_204", "interval": 10,
+            })
+        else:
+            groups.append({"name": group, "type": "select", "proxies": ["DIRECT"]})
+        listeners.append({
+            "name": f"in-{cc.lower()}", "type": "vless", "listen": "0.0.0.0",
+            "port": 21000 + idx, "proxy": group, "ws-path": f"/ws/{cc.lower()}",
+            "allow-insecure": True,
+            "users": [{"username": cc.lower(), "uuid": config["uuid"]}],
+        })
+        listeners.append({
+            "name": f"verify-{cc.lower()}", "type": "socks", "listen": "0.0.0.0",
+            "port": 22000 + idx, "proxy": group, "udp": True,
+            "users": [{"username": "verify", "password": config["controller_secret"]}],
+        })
+        for n, name in enumerate(names):
+            listeners.append({
+                "name": f"verify-{cc.lower()}-{n+1}", "type": "socks", "listen": "0.0.0.0",
+                "port": 23000 + idx * 10 + n, "proxy": name, "udp": True,
+                "users": [{"username": "verify", "password": config["controller_secret"]}],
+            })
+        meta[cc] = country_meta
+    doc = {
+        "mixed-port": 7890, "allow-lan": False, "mode": "rule", "log-level": "warning",
+        "ipv6": False, "external-controller": "0.0.0.0:9090",
+        "secret": config["controller_secret"],
+        "dns": {"enable": True, "ipv6": False, "enhanced-mode": "fake-ip",
+                "nameserver": ["1.1.1.1", "8.8.8.8"]},
+        "proxies": proxies, "proxy-groups": groups, "listeners": listeners,
+        "rules": ["MATCH,DIRECT"],
+    }
+    return doc, meta
+
+
+def controller(path, method="GET", payload=None, timeout=15):
+    config = cfg()
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        "http://core:9090" + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + config["controller_secret"],
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = r.read()
+        return json.loads(body) if body else {}
+
+
+def curl_via_socks(port, url, timeout=25):
+    config = cfg()
+    auth = urllib.parse.quote("verify") + ":" + urllib.parse.quote(config["controller_secret"])
+    cmd = ["curl", "-fsSL", "--max-time", str(timeout),
+           "--socks5-hostname", f"{auth}@core:{port}", url]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+    if out.returncode != 0:
+        raise RuntimeError((out.stderr or "curl failed").strip()[-300:])
+    return out.stdout
+
+
+def verify_country(cc, index, port=None):
+    result = {"ok": False, "checked_at": int(time.time())}
+    try:
+        delay = controller(
+            f"/group/HOME-{cc}/delay?url=" +
+            urllib.parse.quote("https://www.gstatic.com/generate_204", safe="") +
+            "&timeout=15000", timeout=20)
+        result["delay_ms"] = delay.get("delay")
+    except Exception as e:
+        result["delay_error"] = str(e)[:200]
+    try:
+        info = json.loads(curl_via_socks(port or (22000 + index), "https://ipinfo.io/json", 18))
+        result.update({"exit_ip": info.get("ip"), "exit_country": info.get("country"),
+                       "org": info.get("org"), "city": info.get("city")})
+    except Exception as e:
+        result["exit_error"] = str(e)[:200]
+    try:
+        if not result.get("exit_ip"):
+            raise RuntimeError("exit check failed; skip purity check")
+        pure = json.loads(curl_via_socks(port or (22000 + index), "https://my.ippure.com/v1/info", 18))
+        result.update({"is_residential": pure.get("isResidential"),
+                       "fraud_score": pure.get("fraudScore"),
+                       "ippure_ip": pure.get("ip")})
+    except Exception as e:
+        result["ippure_error"] = str(e)[:200]
+    result["ok"] = bool(result.get("exit_ip") and result.get("exit_country") == cc)
+    return result
+
+
+def refresh(reason="scheduled"):
+    if not refresh_lock.acquire(blocking=False):
+        return {"ok": False, "error": "refresh already running"}
+    started = int(time.time())
+    try:
+        config = cfg()
+        rows = fetch_gateways()
+        selected = select_gateways(rows, config["countries"], min(8, int(config["per_country"]) * 2))
+        doc, meta = build_mihomo(selected, config)
+        if not doc["proxies"]:
+            raise RuntimeError("no usable gateways selected; keeping previous config")
+        def publish(document):
+            CANDIDATE_PATH.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+            os.chmod(CANDIDATE_PATH, 0o600)
+            test = subprocess.run(
+                ["/usr/local/bin/mihomo", "-t", "-d", str(DATA), "-f", str(CANDIDATE_PATH)],
+                capture_output=True, text=True, timeout=60)
+            if test.returncode != 0:
+                raise RuntimeError("mihomo config test failed: " + (test.stdout + test.stderr)[-800:])
+            CANDIDATE_PATH.replace(MIHOMO_PATH)
+            os.chmod(MIHOMO_PATH, 0o600)
+            last_error = None
+            for _ in range(15):
+                try:
+                    controller("/configs?force=true", "PUT", {"path": str(MIHOMO_PATH)}, timeout=30)
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+                    time.sleep(2)
+            if last_error:
+                print("controller reload deferred:", last_error, flush=True)
+            time.sleep(3)
+
+        publish(doc)
+        # Phase 2: test every candidate line, keep verified residential exits first.
+        jobs = []
+        for idx, cc in enumerate(config["countries"]):
+            for n, row in enumerate(selected.get(cc, [])):
+                jobs.append((cc, idx, n, row))
+        def check(job):
+            cc, idx, n, row = job
+            return cc, n, verify_country(cc, idx, port=23000 + idx * 10 + n)
+        results = {}
+        if jobs:
+            with ThreadPoolExecutor(max_workers=10) as pool:
+                for cc, n, ver in pool.map(check, jobs):
+                    results.setdefault(cc, {})[n] = ver
+        filtered = {}
+        for cc in config["countries"]:
+            ranked = []
+            for n, row in enumerate(selected.get(cc, [])):
+                ver = (results.get(cc) or {}).get(n, {})
+                quality = 0
+                if ver.get("ok"): quality += 100
+                if ver.get("is_residential") is True: quality += 30
+                if ver.get("fraud_score") is not None: quality -= min(float(ver["fraud_score"]), 100)
+                row["_verification"] = ver
+                ranked.append((quality, row))
+            ranked.sort(key=lambda x: x[0], reverse=True)
+            good = [row for quality, row in ranked if quality >= 100]
+            filtered[cc] = (good or [row for _, row in ranked])[:int(config["per_country"])]
+        selected = filtered
+        doc, meta = build_mihomo(selected, config)
+        for cc in config["countries"]:
+            for item, row in zip(meta.get(cc, []), selected.get(cc, [])):
+                item["verification"] = row.get("_verification") or {}
+        publish(doc)
+        countries = {}
+        for idx, cc in enumerate(config["countries"]):
+            if meta.get(cc):
+                verification = {}
+                for attempt in range(3):
+                    verification = verify_country(cc, idx)
+                    if verification.get("ok"):
+                        break
+                    time.sleep(5)
+            else:
+                verification = {"ok": False, "checked_at": int(time.time()),
+                                "error": "no gateway available"}
+            countries[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": FLAG.get(cc, ""),
+                             "gateways": meta.get(cc, []), "verification": verification}
+        state = {"ok": True, "reason": reason, "updated_at": int(time.time()),
+                 "started_at": started, "source_rows": len(rows), "countries": countries}
+        save_json(STATE_PATH, state)
+        return state
+    except Exception as e:
+        old = load_json(STATE_PATH, {})
+        old.update({"ok": False, "last_error": str(e)[:1000],
+                    "last_error_at": int(time.time()), "reason": reason})
+        save_json(STATE_PATH, old)
+        print("refresh failed:", e, flush=True)
+        return old
+    finally:
+        refresh_lock.release()
+
+
+def public_base(config):
+    scheme, host, port = config["public_scheme"], config["public_host"], int(config["public_port"])
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+def node_name(cc):
+    return f"{FLAG.get(cc, '')} {COUNTRY_NAMES.get(cc, cc)}家宽".strip()
+
+
+def vless_link(cc, config):
+    q = {"encryption": "none", "type": "ws", "path": f"/ws/{cc.lower()}"}
+    if config["public_scheme"] == "https":
+        q.update({"security": "tls", "sni": config["public_host"], "host": config["public_host"]})
+    else:
+        q["security"] = "none"
+    return (f"vless://{config['uuid']}@{config['public_host']}:{config['public_port']}?"
+            + urllib.parse.urlencode(q) + "#" + urllib.parse.quote(node_name(cc)))
+
+
+def clash_yaml(config):
+    lines = ["mixed-port: 7890", "allow-lan: false", "mode: rule", "proxies:"]
+    names = []
+    for cc in config["countries"]:
+        name = node_name(cc); names.append(name)
+        lines += [f"  - name: {json.dumps(name, ensure_ascii=False)}", "    type: vless",
+                  f"    server: {config['public_host']}", f"    port: {config['public_port']}",
+                  f"    uuid: {config['uuid']}", "    udp: true",
+                  f"    tls: {'true' if config['public_scheme'] == 'https' else 'false'}",
+                  "    network: ws", "    ws-opts:", f"      path: /ws/{cc.lower()}"]
+        if config["public_scheme"] == "https":
+            lines += ["      headers:", f"        Host: {config['public_host']}"]
+    lines += ["proxy-groups:", "  - name: 家宽云", "    type: select", "    proxies:"]
+    lines += [f"      - {json.dumps(n, ensure_ascii=False)}" for n in names]
+    lines += ["rules:", "  - MATCH,家宽云", ""]
+    return "\n".join(lines)
+
+
+def password_ok(password, encoded):
+    try:
+        algo, iterations, salt, digest = encoded.split("$", 3)
+        calc = hashlib.pbkdf2_hmac(algo, password.encode(), bytes.fromhex(salt), int(iterations))
+        return hmac.compare_digest(calc.hex(), digest)
+    except Exception:
+        return False
+
+
+def session_value(config):
+    msg = ("admin:" + config["sub_token"]).encode()
+    return hmac.new(config["controller_secret"].encode(), msg, hashlib.sha256).hexdigest()
+
+
+def dashboard(config, state, is_admin):
+    cards = []
+    for cc in config["countries"]:
+        item = (state.get("countries") or {}).get(cc, {})
+        ver = item.get("verification") or {}
+        gateways = item.get("gateways") or []
+        status = "在线" if ver.get("ok") else ("待验证" if gateways else "暂无线路")
+        cls = "ok" if ver.get("ok") else ("warn" if gateways else "bad")
+        rows = "".join(
+            f"<li><code>{html.escape(g.get('ip',''))}</code><span>{html.escape((g.get('operator') or '')[:42])}</span>"
+            f"<b>{g.get('speed_mbps',0)} Mbps</b></li>" for g in gateways)
+        detail = ""
+        if ver.get("exit_ip"):
+            detail = (f"出口 {html.escape(str(ver['exit_ip']))} · {html.escape(str(ver.get('org') or ''))}"
+                      f" · 延迟 {ver.get('delay_ms') or '-'}ms")
+            if ver.get("is_residential") is not None:
+                detail += f" · 住宅 {ver['is_residential']} · 欺诈分 {ver.get('fraud_score')}"
+        cards.append(f"""<section class=card><div class=head><h2>{FLAG.get(cc,'')} {COUNTRY_NAMES.get(cc,cc)}</h2>
+        <span class="badge {cls}">{status}</span></div><p>{html.escape(detail or '等待本轮端到端验证')}</p>
+        <ul>{rows or '<li>本轮没有合格网关，不用别国顶替</li>'}</ul></section>""")
+    updated = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state.get("updated_at", 0))) if state.get("updated_at") else "尚未完成"
+    admin = ""
+    if is_admin:
+        base = public_base(config)
+        admin = f"""<section class=panel><h2>管理员</h2>
+        <p>小火箭订阅</p><code class=copy>{base}/sub/{config['sub_token']}</code>
+        <p>Clash Meta 订阅</p><code class=copy>{base}/clash/{config['sub_token']}</code>
+        <form method=post action=/admin/refresh><button>立即拉新换血</button></form></section>"""
+    else:
+        admin = """<section class=panel><h2>管理员登录</h2><form method=post action=/admin/login>
+        <input type=password name=password placeholder=管理员密码 required><button>登录</button></form></section>"""
+    error = f"<p class=error>{html.escape(state.get('last_error',''))}</p>" if state.get("last_error") else ""
+    return f"""<!doctype html><html lang=zh-CN><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>家宽云</title>
+<style>
+:root{{--bg:#070a09;--card:#101713;--line:#213028;--text:#edf7f0;--muted:#9db3a5;--green:#00ff41;--warn:#ffd166;--bad:#ff6b6b}}
+*{{box-sizing:border-box}}body{{margin:0;background:radial-gradient(circle at top,#12301d,#070a09 55%);color:var(--text);font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}}
+main{{max-width:1180px;margin:auto;padding:34px 18px 60px}}h1{{font-size:44px;margin:0}}h1 span{{color:var(--green)}}
+.sub{{color:var(--muted);margin:8px 0 26px}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:16px}}
+.card,.panel{{background:rgba(16,23,19,.92);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 16px 40px #0008}}
+.head{{display:flex;justify-content:space-between;align-items:center}}h2{{margin:0}}.badge{{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:13px}}
+.ok{{color:var(--green)}}.warn{{color:var(--warn)}}.bad{{color:var(--bad)}}p{{color:var(--muted);line-height:1.6}}
+ul{{list-style:none;padding:0;margin:14px 0 0}}li{{display:grid;grid-template-columns:118px 1fr auto;gap:8px;padding:9px 0;border-top:1px solid var(--line);font-size:13px}}
+li span{{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}code{{color:#b7ffc7;word-break:break-all}}
+.panel{{margin-top:16px}}input,button{{font:inherit;border-radius:10px;padding:11px 14px}}input{{background:#0a0f0c;color:var(--text);border:1px solid var(--line);min-width:240px}}
+button{{background:var(--green);border:0;font-weight:700;cursor:pointer;margin-left:8px}}.copy{{display:block;background:#0a0f0c;border:1px solid var(--line);padding:12px;border-radius:10px}}
+.error{{color:var(--bad)}}footer{{color:var(--muted);font-size:13px;margin-top:24px;line-height:1.7}}
+@media(max-width:640px){{h1{{font-size:34px}}li{{grid-template-columns:1fr auto}}li span{{display:none}}button{{margin:8px 0 0}}}}
+</style></head><body><main><h1>家宽<span>云</span></h1>
+<p class=sub>自动挖取多国志愿者家庭宽带出口 · 固定订阅 · 废线自动切换 · 最后更新 {updated}</p>{error}
+<div class=grid>{''.join(cards)}</div>{admin}
+<footer>志愿者出口会下线或更换 IP，系统会自动测活、切换和拉新，但不能承诺永不波动。请勿用公共志愿者出口登录主力银行、券商或大额支付账号。</footer>
+</main></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "jiakuanyun/1.0"
+
+    def log_message(self, fmt, *args):
+        print(self.address_string(), fmt % args, flush=True)
+
+    def send_body(self, body, status=200, content_type="text/html; charset=utf-8", headers=None):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def is_admin(self):
+        jar = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        morsel = jar.get("jiakuanyun_admin")
+        return bool(morsel and hmac.compare_digest(morsel.value, session_value(cfg())))
+
+    def do_GET(self):
+        config, state = cfg(), load_json(STATE_PATH, {})
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/health":
+            return self.send_body(json.dumps({"ok": True, "updated_at": state.get("updated_at")}),
+                                  content_type="application/json")
+        if path == "/api/status":
+            return self.send_body(json.dumps(state, ensure_ascii=False), content_type="application/json")
+        if path == "/sub/" + config["sub_token"]:
+            links = "\n".join(vless_link(cc, config) for cc in config["countries"])
+            return self.send_body(base64.b64encode(links.encode()).decode(),
+                                  content_type="text/plain; charset=utf-8")
+        if path == "/clash/" + config["sub_token"]:
+            return self.send_body(clash_yaml(config), content_type="text/yaml; charset=utf-8")
+        if path == "/":
+            return self.send_body(dashboard(config, state, self.is_admin()))
+        return self.send_body("not found", 404, "text/plain")
+
+    def do_POST(self):
+        config = cfg()
+        length = min(int(self.headers.get("Content-Length") or 0), 10000)
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode())
+        if self.path == "/admin/login":
+            password = (form.get("password") or [""])[0]
+            if password_ok(password, config["admin_password_hash"]):
+                cookie = f"jiakuanyun_admin={session_value(config)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+                if config["public_scheme"] == "https":
+                    cookie += "; Secure"
+                return self.send_body("", 303, headers={"Location": "/", "Set-Cookie": cookie})
+            return self.send_body("密码错误", 403, "text/plain; charset=utf-8")
+        if self.path == "/admin/refresh":
+            if not self.is_admin():
+                return self.send_body("未登录", 403, "text/plain; charset=utf-8")
+            threading.Thread(target=refresh, args=("manual",), daemon=True).start()
+            return self.send_body("", 303, headers={"Location": "/"})
+        return self.send_body("not found", 404, "text/plain")
+
+
+def scheduler():
+    while True:
+        refresh("scheduled")
+        minutes = max(5, int(cfg().get("refresh_minutes") or 45))
+        time.sleep(minutes * 60)
+
+
+def main():
+    DATA.mkdir(parents=True, exist_ok=True)
+    if not MIHOMO_PATH.exists():
+        # A valid placeholder lets Mihomo start before the first refresh finishes.
+        config = cfg()
+        doc, _ = build_mihomo({}, config)
+        MIHOMO_PATH.write_text(json.dumps(doc), encoding="utf-8")
+        os.chmod(MIHOMO_PATH, 0o600)
+    threading.Thread(target=scheduler, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
