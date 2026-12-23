@@ -40,7 +40,7 @@ COUNTRY_NAMES = {
     "ID": "印度尼西亚", "MY": "马来西亚", "PH": "菲律宾", "NL": "荷兰",
     "FR": "法国", "IT": "意大利", "ES": "西班牙", "PL": "波兰",
     "TR": "土耳其", "AE": "阿联酋", "EC": "厄瓜多尔", "HU": "匈牙利",
-    "LV": "拉脱维亚", "GE": "格鲁吉亚",
+    "LV": "拉脱维亚", "GE": "格鲁吉亚", "NZ": "新西兰",
 }
 FLAG = {cc: "".join(chr(127397 + ord(c)) for c in cc) for cc in COUNTRY_NAMES}
 refresh_lock = threading.Lock()
@@ -392,20 +392,23 @@ def refresh(reason="scheduled"):
             for item, row in zip(meta.get(cc, []), selected.get(cc, [])):
                 item["verification"] = row.get("_verification") or {}
         publish(doc)
+        def check_group(item):
+            idx, cc = item
+            if not meta.get(cc):
+                return cc, {"ok": False, "checked_at": int(time.time()),
+                            "error": "no gateway available"}
+            verification = {}
+            for attempt in range(3):
+                verification = verify_country(cc, idx)
+                if verification.get("ok"):
+                    break
+                time.sleep(5)
+            return cc, verification
         countries = {}
-        for idx, cc in enumerate(config["countries"]):
-            if meta.get(cc):
-                verification = {}
-                for attempt in range(3):
-                    verification = verify_country(cc, idx)
-                    if verification.get("ok"):
-                        break
-                    time.sleep(5)
-            else:
-                verification = {"ok": False, "checked_at": int(time.time()),
-                                "error": "no gateway available"}
-            countries[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": FLAG.get(cc, ""),
-                             "gateways": meta.get(cc, []), "verification": verification}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for cc, verification in pool.map(check_group, enumerate(config["countries"])):
+                countries[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": FLAG.get(cc, ""),
+                                 "gateways": meta.get(cc, []), "verification": verification}
         state = {"ok": True, "reason": reason, "updated_at": int(time.time()),
                  "started_at": started, "source_rows": len(rows), "countries": countries}
         save_json(STATE_PATH, state)
