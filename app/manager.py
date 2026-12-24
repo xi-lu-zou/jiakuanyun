@@ -31,6 +31,7 @@ from pathlib import Path
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 CONFIG_PATH = DATA / "config.json"
 STATE_PATH = DATA / "state.json"
+VERIFY_CACHE_PATH = DATA / "verify-cache.json"
 MIHOMO_PATH = DATA / "mihomo.yaml"
 CANDIDATE_PATH = DATA / "mihomo.candidate.yaml"
 VPN_GATE_URL = "https://www.vpngate.net/api/iphone/"
@@ -96,6 +97,15 @@ def cfg():
     c.setdefault("countries", ["JP", "KR", "US", "TH", "VN"])
     c.setdefault("per_country", 4)
     c.setdefault("refresh_minutes", 45)
+    # Pool A verification cache: a gateway that already verified OK is
+    # not re-dialled every round (only new/unverified candidates are),
+    # until its result ages out and it gets a spot re-check. Failed
+    # gateways cool down briefly instead of dragging every round.
+    c.setdefault("verify_cache_hours", 6)
+    c.setdefault("verify_fail_cooldown_minutes", 45)
+    c.setdefault("verify_cache_keep_days", 7)
+    c.setdefault("verify_concurrency", 24)
+    c.setdefault("verify_timeout_seconds", 10)
     c.setdefault("uuid", "00000000-0000-4000-8000-000000000000")
     c.setdefault("sub_token", "change-me")
     c.setdefault("controller_secret", "change-me")
@@ -350,46 +360,118 @@ def controller(path, method="GET", payload=None, timeout=15):
         return json.loads(body) if body else {}
 
 
+class CurlTimeout(RuntimeError):
+    """The tunnel/query timed out (as opposed to answering badly)."""
+
+
 def curl_via_socks(port, url, timeout=25):
     config = cfg()
     auth = urllib.parse.quote("verify") + ":" + urllib.parse.quote(config["controller_secret"])
     cmd = ["curl", "-fsSL", "--max-time", str(timeout),
            "--socks5-hostname", f"{auth}@core:{port}", url]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+    except subprocess.TimeoutExpired:
+        raise CurlTimeout(f"curl timed out after {timeout}s")
     if out.returncode != 0:
-        raise RuntimeError((out.stderr or "curl failed").strip()[-300:])
+        err = (out.stderr or "curl failed").strip()[-300:]
+        # curl exit 28 is --max-time expiry; a pure timeout means the
+        # volunteer tunnel never came up, so retrying rarely helps.
+        if out.returncode == 28 or "timed out" in err.lower():
+            raise CurlTimeout(err)
+        raise RuntimeError(err)
     return out.stdout
 
 
 def verify_country(cc, index, port=None):
+    """End-to-end check of one candidate line through its socks port.
+
+    ipinfo (exit IP/country) and ippure (residential/fraud) are queried
+    in parallel: neither result is needed to ask the other, and serial
+    queries doubled the wait on slow volunteer tunnels.
+    """
+    config = cfg()
+    timeout = max(3, int(config.get("verify_timeout_seconds") or 10))
     result = {"ok": False, "checked_at": int(time.time())}
-    try:
-        if port:
-            raise RuntimeError("candidate check")
-        delay = controller(
-            f"/group/HOME-{cc}/delay?url=" +
-            urllib.parse.quote("https://www.gstatic.com/generate_204", safe="") +
-            "&timeout=15000", timeout=20)
-        result["delay_ms"] = delay.get("delay")
-    except Exception as e:
-        result["delay_error"] = str(e)[:200]
-    try:
-        info = json.loads(curl_via_socks(port or (22000 + index), "https://ipinfo.io/json", 18))
-        result.update({"exit_ip": info.get("ip"), "exit_country": info.get("country"),
-                       "org": info.get("org"), "city": info.get("city")})
-    except Exception as e:
-        result["exit_error"] = str(e)[:200]
-    try:
-        if not result.get("exit_ip"):
-            raise RuntimeError("exit check failed; skip purity check")
-        pure = json.loads(curl_via_socks(port or (22000 + index), "https://my.ippure.com/v1/info", 18))
-        result.update({"is_residential": pure.get("isResidential"),
-                       "fraud_score": pure.get("fraudScore"),
-                       "ippure_ip": pure.get("ip")})
-    except Exception as e:
-        result["ippure_error"] = str(e)[:200]
+    if not port:
+        # Group check (kept for compatibility; refresh no longer needs
+        # a separate group round, see refresh()).
+        try:
+            delay = controller(
+                f"/group/HOME-{cc}/delay?url=" +
+                urllib.parse.quote("https://www.gstatic.com/generate_204", safe="") +
+                "&timeout=15000", timeout=20)
+            result["delay_ms"] = delay.get("delay")
+        except Exception as e:
+            result["delay_error"] = str(e)[:200]
+    socks_port = port or (22000 + index)
+    def query(url):
+        return json.loads(curl_via_socks(socks_port, url, timeout))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        info_future = pool.submit(query, "https://ipinfo.io/json")
+        pure_future = pool.submit(query, "https://my.ippure.com/v1/info")
+        try:
+            info = info_future.result()
+            result.update({"exit_ip": info.get("ip"), "exit_country": info.get("country"),
+                           "org": info.get("org"), "city": info.get("city")})
+        except CurlTimeout as e:
+            result["exit_error"] = str(e)[:200]
+            result["timed_out"] = True
+        except Exception as e:
+            result["exit_error"] = str(e)[:200]
+        try:
+            pure = pure_future.result()
+            result.update({"is_residential": pure.get("isResidential"),
+                           "fraud_score": pure.get("fraudScore"),
+                           "ippure_ip": pure.get("ip")})
+        except Exception as e:
+            result["ippure_error"] = str(e)[:200]
     result["ok"] = bool(result.get("exit_ip") and result.get("exit_country") == cc)
     return result
+
+
+# ---- Pool A verification cache -------------------------------------------
+# Re-dialling every candidate every round was the slow part of refresh:
+# hundreds of volunteer tunnels, most of them already known good or
+# known dead. Results are cached per gateway; each round only dials
+# candidates that have never been verified, whose OK result aged out
+# (spot re-check, so a silently dead line does not stay "online"), or
+# whose failure cooldown expired.
+def gateway_key(cc, row):
+    ovpn = row.get("_ovpn") or {}
+    return "|".join(str(x) for x in (
+        cc, row.get("IP") or "", ovpn.get("server") or "",
+        ovpn.get("port") or "", ovpn.get("proto") or ""))
+
+
+def load_verify_cache():
+    cache = load_json(VERIFY_CACHE_PATH, {})
+    return cache if isinstance(cache, dict) else {}
+
+
+def cached_verification(cache, key, config, now):
+    """Return (verification, kind) on a usable cache hit, else (None, why).
+
+    kind is "ok" for a still-fresh verified line, "fail_cooldown" for a
+    recently failed line that should not be retried yet.
+    """
+    entry = cache.get(key)
+    if not isinstance(entry, dict) or not entry.get("checked_at"):
+        return None, "new"
+    age = now - int(entry["checked_at"])
+    if entry.get("ok"):
+        if age < int(config.get("verify_cache_hours") or 6) * 3600:
+            return {**entry, "cached": True}, "ok"
+        return None, "expired_ok"
+    if age < int(config.get("verify_fail_cooldown_minutes") or 45) * 60:
+        return {**entry, "cached": True}, "fail_cooldown"
+    return None, "expired_fail"
+
+
+def prune_verify_cache(cache, config, now):
+    keep = int(config.get("verify_cache_keep_days") or 7) * 86400
+    return {k: v for k, v in cache.items()
+            if isinstance(v, dict) and now - int(v.get("checked_at") or 0) < keep}
 
 
 def caddy_text(config, countries):
@@ -517,9 +599,14 @@ def cf_mine(config):
         return {"updated_at": int(time.time()), "candidates": 0,
                 "screened": 0, "verified": 0, "nodes": []}
     candidates = {}
-    for cc, domain in CF_POOL_DOMAINS.items():
-        for ip in cf_resolve(domain)[:60]:
-            candidates.setdefault(ip, cc)
+    # Resolve all pool domains in parallel; serial DNS lookups were a
+    # visible slice of every refresh round.
+    with ThreadPoolExecutor(max_workers=len(CF_POOL_DOMAINS)) as pool:
+        resolved = pool.map(lambda item: (item[0], cf_resolve(item[1])),
+                            CF_POOL_DOMAINS.items())
+        for cc, ips in resolved:
+            for ip in ips[:60]:
+                candidates.setdefault(ip, cc)
     screened = cf_screen(sorted(candidates))
     nodes = []
     ordered = sorted(screened.items(), key=lambda kv: bool(kv[1].get("proxy")))
@@ -534,7 +621,7 @@ def cf_mine(config):
                 "asn": info.get("as") or "", "hosting": False,
                 "proxy_flag": bool(info.get("proxy")),
                 "delay_ms": ver["delay_ms"], "checked_at": int(time.time())}
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=24) as pool:
         for node in pool.map(check, ordered[:80]):
             if node:
                 nodes.append(node)
@@ -747,7 +834,12 @@ def refresh(reason="scheduled"):
     if not refresh_lock.acquire(blocking=False):
         return {"ok": False, "error": "refresh already running"}
     started = int(time.time())
+    phases = {}
+    def mark(name, since):
+        phases[name] = round(time.time() - since, 1)
+        return time.time()
     try:
+        phase_t = time.time()
         config = cfg()
         rows = fetch_gateways()
         # Configured countries keep their order; any other country present
@@ -765,6 +857,7 @@ def refresh(reason="scheduled"):
         doc, meta = build_mihomo(selected, config, countries)
         if not doc["proxies"]:
             raise RuntimeError("no usable gateways selected; keeping previous config")
+        phase_t = mark("fetch_select", phase_t)
         def publish(document):
             CANDIDATE_PATH.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
             os.chmod(CANDIDATE_PATH, 0o600)
@@ -789,27 +882,71 @@ def refresh(reason="scheduled"):
             time.sleep(3)
 
         publish(doc)
-        # Phase 2: test every candidate line, keep verified residential exits first.
-        jobs = []
+        phase_t = mark("publish_candidates", phase_t)
+        # Phase 2: verify candidates, but only the ones that need it.
+        # Already-verified lines reuse the cache; recently failed lines
+        # cool down; new/expired candidates are dialled for real.
+        verify_started = time.time()
+        now = int(time.time())
+        cache = load_verify_cache()
+        jobs, results = [], {}
+        cache_hits = cache_ok = cache_fail = 0
         for idx, cc in enumerate(countries):
             for n, row in enumerate(selected.get(cc, [])):
-                jobs.append((cc, idx, n, row))
+                key = gateway_key(cc, row)
+                hit, kind = cached_verification(cache, key, config, now)
+                if hit is not None:
+                    results.setdefault(cc, {})[n] = hit
+                    cache_hits += 1
+                    if kind == "ok":
+                        cache_ok += 1
+                    else:
+                        cache_fail += 1
+                else:
+                    jobs.append((cc, idx, n, row, key))
         def check(job):
-            cc, idx, n, row = job
+            cc, idx, n, row, key = job
             ver = verify_country(cc, idx, port=23000 + idx * 10 + n)
-            if not ver.get("ok"):
-                # Volunteer tunnels often fail the first TLS handshake
-                # while still warming up; one retry rescues real lines.
-                time.sleep(3)
+            if not ver.get("ok") and not ver.get("timed_out"):
+                # Connected but answered badly (wrong exit country, one
+                # query failed): volunteer tunnels often fail the first
+                # TLS handshake while warming up, one retry rescues real
+                # lines. A pure timeout means the tunnel never came up;
+                # retrying it only drags the round out.
+                time.sleep(1)
                 retry = verify_country(cc, idx, port=23000 + idx * 10 + n)
-                if retry.get("ok"):
+                if retry.get("ok") or ver.get("exit_ip") is None:
                     ver = retry
-            return cc, n, ver
-        results = {}
+            return cc, n, key, ver
+        fresh_ok = fresh_fail = 0
         if jobs:
-            with ThreadPoolExecutor(max_workers=10) as pool:
-                for cc, n, ver in pool.map(check, jobs):
+            workers = max(1, int(config.get("verify_concurrency") or 24))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for cc, n, key, ver in pool.map(check, jobs):
                     results.setdefault(cc, {})[n] = ver
+                    cache[key] = {**ver, "cc": cc}
+                    if ver.get("ok"):
+                        fresh_ok += 1
+                    else:
+                        fresh_fail += 1
+        cache = prune_verify_cache(cache, config, int(time.time()))
+        try:
+            save_json(VERIFY_CACHE_PATH, cache)
+        except Exception as e:
+            print("verify cache save failed:", e, flush=True)
+        total_candidates = sum(len(selected.get(cc, [])) for cc in countries)
+        verify_elapsed = time.time() - verify_started
+        verify_stats = {"candidates": total_candidates,
+                        "cache_hits": cache_hits, "cache_ok": cache_ok,
+                        "cache_fail_cooldown": cache_fail,
+                        "fresh": len(jobs), "fresh_ok": fresh_ok,
+                        "fresh_fail": fresh_fail,
+                        "elapsed_seconds": round(verify_elapsed, 1)}
+        print(f"verify: candidates={total_candidates} cache_hits={cache_hits} "
+              f"(ok={cache_ok} fail_cooldown={cache_fail}) fresh={len(jobs)} "
+              f"fresh_ok={fresh_ok} fresh_fail={fresh_fail} "
+              f"elapsed={verify_elapsed:.1f}s", flush=True)
+        phase_t = mark("verify", phase_t)
         filtered = {}
         for cc in countries:
             ranked = []
@@ -834,28 +971,32 @@ def refresh(reason="scheduled"):
             for item, row in zip(meta.get(cc, []), selected.get(cc, [])):
                 item["verification"] = row.get("_verification") or {}
         publish(doc)
-        def check_group(item):
-            idx, cc = item
-            if not meta.get(cc):
-                return cc, {"ok": False, "checked_at": int(time.time()),
-                            "error": "no gateway available"}
-            if not any((g.get("verification") or {}).get("ok") for g in meta[cc]):
-                return cc, {"ok": False, "checked_at": int(time.time()),
-                            "error": "no verified gateway this round"}
-            verification = {}
-            for attempt in range(2):
-                verification = verify_country(cc, idx)
-                if verification.get("ok"):
-                    break
-                time.sleep(5)
-            return cc, verification
+        phase_t = mark("publish_filtered", phase_t)
+        # No separate group verification round: the country's status is
+        # assembled from its best candidate result above (preferring a
+        # verified non-datacenter exit, matching what the subscription
+        # will actually publish). Re-dialling the fallback group here
+        # duplicated phase 2 and kept countries "待验证" for minutes.
         country_state = {}
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for cc, verification in pool.map(check_group, enumerate(countries)):
-                country_state[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": flag(cc),
-                                     "gateways": meta.get(cc, []), "verification": verification}
+        for cc in countries:
+            gateways = meta.get(cc, [])
+            vers = [g.get("verification") or {} for g in gateways]
+            verification = (
+                next((v for v in vers
+                      if v.get("ok") and v.get("is_residential") is not False), None)
+                or next((v for v in vers if v.get("ok")), None)
+                or (vers[0] if vers else
+                    {"ok": False, "checked_at": int(time.time()),
+                     "error": "no gateway available"}))
+            if gateways and not verification.get("ok"):
+                verification = {**verification,
+                                "error": verification.get("error")
+                                or "no verified gateway this round"}
+            country_state[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": flag(cc),
+                                 "gateways": gateways, "verification": verification}
         state = {"ok": True, "reason": reason, "updated_at": int(time.time()),
                  "started_at": started, "source_rows": len(rows),
+                 "verify_stats": verify_stats,
                  "countries_order": countries, "countries": country_state}
         # Pool B mines every round too (pool_mode=ab only); a failure
         # keeps the previous pool.
@@ -876,6 +1017,10 @@ def refresh(reason="scheduled"):
             if old.get("cf_pool"):
                 state["cf_pool"] = old["cf_pool"]
             print("cf pool mining failed:", e, flush=True)
+        mark("cf_pool", phase_t)
+        state["refresh_phases"] = phases
+        print(f"refresh done: reason={reason} phases={phases} "
+              f"total_elapsed={time.time() - started:.1f}s", flush=True)
         save_json(STATE_PATH, state)
         return state
     except Exception as e:
