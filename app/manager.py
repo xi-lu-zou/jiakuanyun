@@ -651,27 +651,36 @@ def dashboard(config, state, is_admin):
         admin = """<section class=panel><h2>管理员登录</h2><form method=post action=/admin/login>
         <input type=password name=password placeholder=管理员密码 required><button>登录</button></form></section>"""
     error = f"<p class=error>{html.escape(state.get('last_error',''))}</p>" if state.get("last_error") else ""
-    return f"""<!doctype html><html lang=zh-CN><head><meta charset=utf-8>
+    return f"""<!doctype html><html lang=zh-CN data-theme=dark><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>家宽云</title>
+<script>try{{document.documentElement.dataset.theme=localStorage.getItem('jiakuanyun-theme')||'dark'}}catch(e){{}}</script>
 <style>
-:root{{--bg:#070a09;--card:#101713;--line:#213028;--text:#edf7f0;--muted:#9db3a5;--green:#00ff41;--warn:#ffd166;--bad:#ff6b6b}}
-*{{box-sizing:border-box}}body{{margin:0;background:radial-gradient(circle at top,#12301d,#070a09 55%);color:var(--text);font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}}
+:root{{--bg:#070a09;--glow:#12301d;--card:rgba(16,23,19,.92);--line:#213028;--text:#edf7f0;--muted:#9db3a5;--green:#00ff41;--warn:#ffd166;--bad:#ff6b6b;--code:#b7ffc7;--field:#0a0f0c;--shadow:#0008}}
+html[data-theme=light]{{--bg:#f4f7f4;--glow:#d9f2df;--card:rgba(255,255,255,.94);--line:#cfe0d4;--text:#12211a;--muted:#5a7264;--green:#00a82e;--warn:#b97d00;--bad:#d92d20;--code:#007a22;--field:#eef4ef;--shadow:#9db3a555}}
+*{{box-sizing:border-box}}body{{margin:0;background:radial-gradient(circle at top,var(--glow),var(--bg) 55%);color:var(--text);font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}}
 main{{max-width:1180px;margin:auto;padding:34px 18px 60px}}h1{{font-size:44px;margin:0}}h1 span{{color:var(--green)}}
 .sub{{color:var(--muted);margin:8px 0 26px}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:16px}}
-.card,.panel{{background:rgba(16,23,19,.92);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 16px 40px #0008}}
+.card,.panel{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 16px 40px var(--shadow)}}
 .head{{display:flex;justify-content:space-between;align-items:center}}h2{{margin:0}}.badge{{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:13px}}
 .ok{{color:var(--green)}}.warn{{color:var(--warn)}}.bad{{color:var(--bad)}}p{{color:var(--muted);line-height:1.6}}
 ul{{list-style:none;padding:0;margin:14px 0 0}}li{{display:grid;grid-template-columns:118px 1fr auto;gap:8px;padding:9px 0;border-top:1px solid var(--line);font-size:13px}}
-li span{{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}code{{color:#b7ffc7;word-break:break-all}}
-.panel{{margin-top:16px}}input,button{{font:inherit;border-radius:10px;padding:11px 14px}}input{{background:#0a0f0c;color:var(--text);border:1px solid var(--line);min-width:240px}}
-button{{background:var(--green);border:0;font-weight:700;cursor:pointer;margin-left:8px}}.copy{{display:block;background:#0a0f0c;border:1px solid var(--line);padding:12px;border-radius:10px}}
+li span{{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}code{{color:var(--code);word-break:break-all}}
+.panel{{margin-top:16px}}input,button{{font:inherit;border-radius:10px;padding:11px 14px}}input{{background:var(--field);color:var(--text);border:1px solid var(--line);min-width:240px}}
+button{{background:var(--green);border:0;font-weight:700;cursor:pointer;margin-left:8px}}.copy{{display:block;background:var(--field);border:1px solid var(--line);padding:12px;border-radius:10px}}
+#theme-toggle{{position:fixed;top:16px;right:16px;margin:0;background:var(--card);color:var(--text);border:1px solid var(--line);font-weight:400;z-index:10}}
 .error{{color:var(--bad)}}footer{{color:var(--muted);font-size:13px;margin-top:24px;line-height:1.7}}
-@media(max-width:640px){{h1{{font-size:34px}}li{{grid-template-columns:1fr auto}}li span{{display:none}}button{{margin:8px 0 0}}}}
-</style></head><body><main><h1>家宽<span>云</span></h1>
+@media(max-width:640px){{h1{{font-size:34px}}li{{grid-template-columns:1fr auto}}li span{{display:none}}button{{margin:8px 0 0}}#theme-toggle{{margin:0}}}}
+</style></head><body><button id=theme-toggle type=button>白天</button><main><h1>家宽<span>云</span></h1>
 <p class=sub>自动挖取多国志愿者家庭宽带出口 · 固定订阅 · 废线自动切换 · 最后更新 {updated}</p>{error}
 <div class=grid>{''.join(cards)}</div>{admin}
 <footer>志愿者出口会下线或更换 IP，系统会自动测活、切换和拉新，但不能承诺永不波动。请勿用公共志愿者出口登录主力银行、券商或大额支付账号。</footer>
-</main></body></html>"""
+</main><script>
+var t=document.getElementById('theme-toggle');
+function paint(){{t.textContent=document.documentElement.dataset.theme==='light'?'黑夜':'白天'}}
+t.onclick=function(){{var next=document.documentElement.dataset.theme==='light'?'dark':'light';
+document.documentElement.dataset.theme=next;try{{localStorage.setItem('jiakuanyun-theme',next)}}catch(e){{}}paint()}};
+paint();
+</script></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):

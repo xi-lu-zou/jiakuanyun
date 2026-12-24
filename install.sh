@@ -151,13 +151,34 @@ if [ -f data/config.json ] && [ "$ASSUME_YES" != 1 ]; then
   ask_yes_no "继续吗" y || exit 0
 fi
 
+ask_admin_password() {
+  echo
+  say "设置管理员密码"
+  echo "管理员密码用来登录家宽云网站，查看订阅链接和手动拉新换血，请自己设置一个并记好。"
+  while true; do
+    read -r -s -p "请设置管理员密码（直接回车则自动生成一个）：" ADMIN_PASSWORD || true; echo
+    if [ -z "$ADMIN_PASSWORD" ]; then
+      ADMIN_PASSWORD="$(python3 -c 'import secrets;print(secrets.token_urlsafe(12))')"
+      echo "已自动生成管理员密码，安装结束时会显示，请保存好。"
+      break
+    fi
+    if [ "${#ADMIN_PASSWORD}" -lt 6 ]; then
+      warn "密码太短，至少 6 位，请重新设置。"; continue
+    fi
+    read -r -s -p "请再输入一次确认：" ADMIN_PASSWORD2 || true; echo
+    if [ "$ADMIN_PASSWORD" = "$ADMIN_PASSWORD2" ]; then break; fi
+    warn "两次输入不一致，请重新设置。"
+  done
+}
+
 if [ ! -f data/config.json ]; then
   if [ "$ASSUME_YES" = 1 ]; then
     ADMIN_PASSWORD="$(python3 -c 'import secrets;print(secrets.token_urlsafe(12))')"
   else
-    read -r -s -p "设置管理员密码（直接回车则自动生成）：" ADMIN_PASSWORD || true; echo
-    [ -n "$ADMIN_PASSWORD" ] || ADMIN_PASSWORD="$(python3 -c 'import secrets;print(secrets.token_urlsafe(12))')"
+    ask_admin_password
   fi
+elif [ "$ASSUME_YES" != 1 ]; then
+  if ask_yes_no "要修改管理员密码吗" n; then ask_admin_password; fi
 fi
 
 say "安装摘要"
@@ -184,7 +205,7 @@ cfg.setdefault('uuid',str(uuid.uuid4()))
 cfg.setdefault('sub_token',secrets.token_urlsafe(24))
 cfg.setdefault('controller_secret',secrets.token_urlsafe(32))
 password=os.environ.get('ADMIN_PASSWORD') or ''
-if password and not cfg.get('admin_password_hash'):
+if password:
     salt=secrets.token_bytes(16); iterations=240000
     digest=hashlib.pbkdf2_hmac('sha256',password.encode(),salt,iterations)
     cfg['admin_password_hash']=f"sha256${iterations}${salt.hex()}${digest.hex()}"
