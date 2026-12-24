@@ -101,7 +101,7 @@ def cfg():
     # not re-dialled every round (only new/unverified candidates are),
     # until its result ages out and it gets a spot re-check. Failed
     # gateways cool down briefly instead of dragging every round.
-    c.setdefault("verify_cache_hours", 6)
+    c.setdefault("verify_cache_hours", 1)
     c.setdefault("verify_fail_cooldown_minutes", 45)
     c.setdefault("verify_cache_keep_days", 7)
     c.setdefault("verify_concurrency", 24)
@@ -460,7 +460,7 @@ def cached_verification(cache, key, config, now):
         return None, "new"
     age = now - int(entry["checked_at"])
     if entry.get("ok"):
-        if age < int(config.get("verify_cache_hours") or 6) * 3600:
+        if age < int(config.get("verify_cache_hours") or 1) * 3600:
             return {**entry, "cached": True}, "ok"
         return None, "expired_ok"
     if age < int(config.get("verify_fail_cooldown_minutes") or 45) * 60:
@@ -1071,6 +1071,61 @@ def subscription_nodes(config):
     return nodes
 
 
+# ---- Subscription liveness probe ------------------------------------
+# A verified volunteer line can die minutes later; the verify cache
+# (1h) alone would keep serving it. Before a subscription is handed
+# out, each published line gets a quick end-to-end probe through its
+# socks verify port (generate_204, short timeout, parallel). Lines
+# that fail are dropped from THIS response only; state is untouched,
+# so a transient hiccup does not delete a good line permanently.
+# Results are cached briefly so repeated subscription pulls (clients
+# auto-update) do not re-probe every time.
+_probe_cache = {"at": 0, "alive": {}}
+_probe_lock = threading.Lock()
+
+
+def _probe_line(cc, idx, suffix):
+    # suffix "" is the country fallback group (socks 22000+idx).
+    # Suffix k (2..6) is the fallback group starting at gateway index
+    # k-1 (0-based); probing that gateway's own verify port
+    # (23000+idx*10+(k-1)) tells whether its first line is alive.
+    if suffix == "":
+        port = 22000 + idx
+    else:
+        port = 23000 + idx * 10 + (int(suffix) - 1)
+    try:
+        curl_via_socks(port, "https://www.gstatic.com/generate_204", timeout=6)
+        return True
+    except Exception:
+        return False
+
+
+def live_subscription_nodes(config):
+    nodes = subscription_nodes(config)
+    if not nodes:
+        return nodes
+    state = load_json(STATE_PATH, {})
+    order = effective_countries(config, state)
+    ttl = max(30, int(config.get("probe_cache_seconds") or 120))
+    now = time.time()
+    with _probe_lock:
+        if now - _probe_cache["at"] < ttl and _probe_cache["alive"]:
+            alive = _probe_cache["alive"]
+            return [(cc, suf) for cc, suf in nodes if alive.get((cc, suf), True)]
+    jobs = [(cc, order.index(cc) if cc in order else 0, suf) for cc, suf in nodes]
+    alive = {}
+    with ThreadPoolExecutor(max_workers=min(24, len(jobs))) as pool:
+        for (cc, suf), ok in zip(nodes, pool.map(lambda j: _probe_line(*j), jobs)):
+            alive[(cc, suf)] = ok
+    with _probe_lock:
+        _probe_cache["at"] = now
+        _probe_cache["alive"] = alive
+    live = [(cc, suf) for cc, suf in nodes if alive.get((cc, suf))]
+    # Never hand out an empty subscription because probing itself
+    # failed (core down, network blip): fall back to verified list.
+    return live or nodes
+
+
 def vless_link(cc, config, suffix=""):
     q = {"encryption": "none", "type": "ws", "path": f"/ws/{cc.lower()}{suffix}"}
     if config["public_scheme"] == "https":
@@ -1112,7 +1167,7 @@ def cf_vless_link(config, node):
 def clash_yaml(config):
     lines = ["mixed-port: 7890", "allow-lan: false", "mode: rule", "proxies:"]
     names = []
-    for cc, suffix in subscription_nodes(config):
+    for cc, suffix in live_subscription_nodes(config):
         name = node_name(cc, suffix); names.append(name)
         lines += [f"  - name: {json.dumps(name, ensure_ascii=False)}", "    type: vless",
                   f"    server: {config['public_host']}", f"    port: {config['public_port']}",
@@ -1155,7 +1210,7 @@ def qr_svg(url):
     try:
         import segno
         out = io.BytesIO()
-        segno.make(url, error="m").save(out, kind="svg", scale=6, border=2,
+        segno.make(url, error="m").save(out, kind="svg", scale=6, border=4,
                                          dark="#000000", light="#ffffff")
         return out.getvalue().decode()
     except Exception:
@@ -1276,7 +1331,7 @@ button{{background:var(--green);border:0;font-weight:700;cursor:pointer;margin-l
 #theme-toggle{{position:fixed;top:16px;right:16px;margin:0;background:var(--card);color:var(--text);border:1px solid var(--line);font-weight:400;z-index:10}}
 .actions{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 4px}}.actions button{{margin:0}}
 .actions .dl{{color:var(--green);text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:11px 14px;background:var(--card)}}
-.qr{{margin:12px 0}}.qr svg{{width:220px;height:220px;max-width:70vw;background:#fff;border-radius:12px;padding:8px}}
+.qr{{margin:12px 0}}.qr svg{{width:260px;height:260px;max-width:80vw;background:#fff;padding:16px;box-sizing:content-box}}
 .error{{color:var(--bad)}}footer{{color:var(--muted);font-size:13px;margin-top:24px;line-height:1.7}}
 @media(max-width:640px){{h1{{font-size:34px}}li{{grid-template-columns:1fr auto}}li span{{display:none}}button{{margin:8px 0 0}}#theme-toggle{{margin:0}}}}
 </style></head><body><button id=theme-toggle type=button>白天</button><main><h1>家宽<span>云</span></h1>
@@ -1332,7 +1387,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             return self.send_body(json.dumps(state, ensure_ascii=False), content_type="application/json")
         if path == "/sub/" + config["sub_token"]:
-            links = [vless_link(cc, config, suffix) for cc, suffix in subscription_nodes(config)]
+            links = [vless_link(cc, config, suffix) for cc, suffix in live_subscription_nodes(config)]
             node = cf_node(config)
             if node:
                 links.append(cf_vless_link(config, node))

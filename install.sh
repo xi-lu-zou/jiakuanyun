@@ -58,16 +58,53 @@ die() { printf '\033[1;31m错误：%s\033[0m\n' "$*" >&2; exit 1; }
 ask() {
   local prompt="$1" default="${2:-}" value=""
   if [ "$ASSUME_YES" = 1 ]; then printf '%s' "$default"; return; fi
-  if [ -n "$default" ]; then read -r -p "$prompt [$default]：" value || true
+  if [ -n "$default" ]; then read -r -p "$prompt [$default] 直接回车用默认：" value || true
   else read -r -p "$prompt：" value || true; fi
   printf '%s' "${value:-$default}"
 }
 ask_yes_no() {
   local prompt="$1" default="${2:-y}" value=""
   if [ "$ASSUME_YES" = 1 ]; then [ "$default" = y ]; return; fi
-  read -r -p "$prompt（y/n）[$default]：" value || true
+  read -r -p "$prompt 是输 y，否输 n [$default] 直接回车用默认：" value || true
   value="${value:-$default}"
   case "$value" in y|Y|yes|YES|是) return 0;; *) return 1;; esac
+}
+port_in_use() {
+  ss -tln 2>/dev/null | grep -Eq ":$1[[:space:]]"
+}
+# 端口先检测：默认被占就给备选列表让用户选序号，不用懂端口
+ask_port() {
+  local label="$1" default="$2" choice port
+  if [ "$ASSUME_YES" = 1 ]; then printf '%s' "$default"; return; fi
+  if ! port_in_use "$default"; then
+    ask "$label" "$default"; return
+  fi
+  warn "端口 $default 已被占用，不能用。"
+  echo "请选一个空闲端口，输入序号："
+  local options=() i=1
+  for port in 8080 8888 18080 18082 28080; do
+    [ "$port" = "$default" ] && continue
+    if port_in_use "$port"; then
+      echo "  $i) $port（已被占用）"
+    else
+      echo "  $i) $port（空闲，推荐）"
+    fi
+    options+=("$port"); i=$((i+1))
+  done
+  echo "  0) 自己输入端口号"
+  while true; do
+    choice="$(ask '输入序号' '1')"
+    case "$choice" in
+      0) port="$(ask '输入端口号' '')";;
+      [1-5]) port="${options[$((choice-1))]}";;
+      *) warn "请输入 0-5 的序号"; continue;;
+    esac
+    if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+      if port_in_use "$port"; then warn "端口 $port 也被占用，换一个。"; continue; fi
+      printf '%s' "$port"; return
+    fi
+    warn "端口号不正确，请输入 1-65535 的数字。"
+  done
 }
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -139,16 +176,19 @@ if [ -z "$BEHIND_PROXY" ]; then
   fi
 fi
 if [ "$BEHIND_PROXY" = 1 ]; then
-  WEB_PORT="${WEB_PORT:-$(ask '本机监听端口' '18082')}"
+  WEB_PORT="${WEB_PORT:-$(ask_port '本机监听端口' '18082')}"
   PUBLIC_PORT=443; PUBLIC_SCHEME="https"
 elif [ "$USE_DOMAIN" = 0 ]; then
-  WEB_PORT="${WEB_PORT:-$(ask '网站端口' '80')}"
+  WEB_PORT="${WEB_PORT:-$(ask_port '网站端口' '80')}"
   PUBLIC_PORT="$WEB_PORT"
+  if [ "$WEB_PORT" != 80 ]; then
+    warn "提醒：网站用 $WEB_PORT 端口。如果打不开，去 VPS 面板防火墙/安全组放行 $WEB_PORT 端口。"
+  fi
 else
   WEB_PORT=80
 fi
 
-[ -n "$COUNTRIES" ] || COUNTRIES="$(ask '要挖哪些国家？输入代码，逗号分隔' 'JP,KR,US,TH,VN')"
+[ -n "$COUNTRIES" ] || COUNTRIES="$(ask '要挖哪些国家，代码逗号分隔' 'JP,KR,US,TH,VN')"
 COUNTRIES="$(printf '%s' "$COUNTRIES" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]' | sed 's/,,*/,/g;s/^,//;s/,$//')"
 [[ "$COUNTRIES" =~ ^[A-Z]{2}(,[A-Z]{2})*$ ]] || die "国家列表格式不正确：$COUNTRIES"
 [ -n "$PER_COUNTRY" ] || PER_COUNTRY="$(ask '每个国家保留几条线路' '6')"
@@ -164,7 +204,8 @@ fi
 ask_admin_password() {
   echo
   say "设置管理员密码"
-  echo "管理员密码用来登录家宽云网站，查看订阅链接和手动拉新换血，请自己设置一个并记好。"
+  echo "管理员密码用来登录网站看订阅链接。"
+  echo "自己设置一个并记好，直接回车自动生成。"
   while true; do
     read -r -s -p "请设置管理员密码（直接回车则自动生成一个）：" ADMIN_PASSWORD || true; echo
     if [ -z "$ADMIN_PASSWORD" ]; then
@@ -200,8 +241,10 @@ if [ -z "$POOL_MODE" ]; then
     EXISTING_POOL="$(python3 -c 'import json;print(json.load(open("data/config.json")).get("pool_mode",""))' 2>/dev/null || true)"
     DEFAULT_CHOICE=1; [ "$EXISTING_POOL" = "ab" ] && DEFAULT_CHOICE=2
     say "选择模式"
-    echo "  1) 只用池 A：志愿者家庭宽带出口。零风险，不需要任何第三方账号。（推荐）"
-    echo "  2) 池 A + 池 B：多一条 Cloudflare 借出口节点，出口更丰富，但有风险（下一步会说明）。"
+    echo "  1) 只用池 A（推荐）"
+    echo "     志愿者家庭宽带出口，零风险，不用任何第三方账号"
+    echo "  2) 池 A + 池 B"
+    echo "     多一条 Cloudflare 借出口节点，有风险，下一步会说明"
     while true; do
       POOL_CHOICE="$(ask '请选择模式，输入 1 或 2' "$DEFAULT_CHOICE")"
       case "$POOL_CHOICE" in
