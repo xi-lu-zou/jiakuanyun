@@ -79,31 +79,31 @@ ask_port() {
   if ! port_in_use "$default"; then
     ask "$label" "$default"; return
   fi
-  warn "端口 $default 已被占用，不能用。"
-  echo "请选一个空闲端口，输入序号："
+  warn "端口 $default 已被占用，不能用。" >&2
+  echo "请选一个空闲端口，输入序号：" >&2
   local options=() i=1
   for port in 8080 8888 18080 18082 28080; do
     [ "$port" = "$default" ] && continue
     if port_in_use "$port"; then
-      echo "  $i) $port（已被占用）"
+      echo "  $i) $port（已被占用）" >&2
     else
-      echo "  $i) $port（空闲，推荐）"
+      echo "  $i) $port（空闲，推荐）" >&2
     fi
     options+=("$port"); i=$((i+1))
   done
-  echo "  0) 自己输入端口号"
+  echo "  0) 自己输入端口号" >&2
   while true; do
     choice="$(ask '输入序号' '1')"
     case "$choice" in
       0) port="$(ask '输入端口号' '')";;
       [1-5]) port="${options[$((choice-1))]}";;
-      *) warn "请输入 0-5 的序号"; continue;;
+      *) warn "请输入 0-5 的序号" >&2; continue;;
     esac
     if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
-      if port_in_use "$port"; then warn "端口 $port 也被占用，换一个。"; continue; fi
+      if port_in_use "$port"; then warn "端口 $port 也被占用，换一个。" >&2; continue; fi
       printf '%s' "$port"; return
     fi
-    warn "端口号不正确，请输入 1-65535 的数字。"
+    warn "端口号不正确，请输入 1-65535 的数字。" >&2
   done
 }
 SUDO=""
