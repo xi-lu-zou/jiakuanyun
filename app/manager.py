@@ -41,8 +41,33 @@ COUNTRY_NAMES = {
     "FR": "法国", "IT": "意大利", "ES": "西班牙", "PL": "波兰",
     "TR": "土耳其", "AE": "阿联酋", "EC": "厄瓜多尔", "HU": "匈牙利",
     "LV": "拉脱维亚", "GE": "格鲁吉亚", "NZ": "新西兰",
+    "PA": "巴拿马", "HR": "克罗地亚", "CL": "智利", "CO": "哥伦比亚",
+    "PE": "秘鲁", "UY": "乌拉圭", "PY": "巴拉圭", "BO": "玻利维亚",
+    "CR": "哥斯达黎加", "GT": "危地马拉", "DO": "多米尼加", "SE": "瑞典",
+    "NO": "挪威", "FI": "芬兰", "DK": "丹麦", "CH": "瑞士", "AT": "奥地利",
+    "BE": "比利时", "PT": "葡萄牙", "CZ": "捷克", "SK": "斯洛伐克",
+    "RO": "罗马尼亚", "BG": "保加利亚", "GR": "希腊", "RS": "塞尔维亚",
+    "SI": "斯洛文尼亚", "EE": "爱沙尼亚", "LT": "立陶宛", "IL": "以色列",
+    "EG": "埃及", "ZA": "南非", "NG": "尼日利亚", "KE": "肯尼亚",
+    "MA": "摩洛哥", "DZ": "阿尔及利亚", "TN": "突尼斯", "PK": "巴基斯坦",
+    "BD": "孟加拉国", "LK": "斯里兰卡", "NP": "尼泊尔", "KH": "柬埔寨",
+    "MM": "缅甸", "LA": "老挝", "MN": "蒙古", "KZ": "哈萨克斯坦",
+    "UZ": "乌兹别克斯坦", "AM": "亚美尼亚", "AZ": "阿塞拜疆", "MD": "摩尔多瓦",
+    "AL": "阿尔巴尼亚", "MK": "北马其顿", "BA": "波黑", "ME": "黑山",
+    "IS": "冰岛", "IE": "爱尔兰", "LU": "卢森堡", "MT": "马耳他", "CY": "塞浦路斯",
+    "BY": "白俄罗斯", "KG": "吉尔吉斯斯坦", "TJ": "塔吉克斯坦", "TM": "土库曼斯坦",
+    "IQ": "伊拉克", "IR": "伊朗", "SA": "沙特阿拉伯", "QA": "卡塔尔",
+    "KW": "科威特", "OM": "阿曼", "JO": "约旦", "LB": "黎巴嫩",
+    "VE": "委内瑞拉", "CU": "古巴", "JM": "牙买加", "PR": "波多黎各",
+    "FJ": "斐济", "PG": "巴布亚新几内亚",
 }
-FLAG = {cc: "".join(chr(127397 + ord(c)) for c in cc) for cc in COUNTRY_NAMES}
+
+
+def flag(cc):
+    return "".join(chr(127397 + ord(c)) for c in cc) if len(cc) == 2 else ""
+
+
+FLAG = {cc: flag(cc) for cc in COUNTRY_NAMES}
 refresh_lock = threading.Lock()
 
 
@@ -191,9 +216,9 @@ def select_gateways(rows, countries, per_country):
     return selected
 
 
-def build_mihomo(selected, config):
+def build_mihomo(selected, config, countries=None):
     proxies, groups, listeners, meta = [], [], [], {}
-    for idx, cc in enumerate(config["countries"]):
+    for idx, cc in enumerate(countries or config["countries"]):
         names = []
         country_meta = []
         for n, row in enumerate(selected.get(cc, []), 1):
@@ -258,22 +283,22 @@ def build_mihomo(selected, config):
                 "port": 23000 + idx * 10 + n, "proxy": name, "udp": True,
                 "users": [{"username": "verify", "password": config["controller_secret"]}],
             })
-        if len(names) >= 2:
-            group2 = f"HOME-{cc}2"
+        # Expose up to six distinct verified exits per country as separate
+        # nodes; each extra node is a fallback group rotated to start at
+        # that exit, so a dead first line does not take the others down.
+        for k in range(2, min(len(names), 6) + 1):
+            groupk = f"HOME-{cc}{k}"
             groups.append({
-                "name": group2, "type": "fallback", "proxies": names[1:] + names[:1],
+                "name": groupk, "type": "fallback",
+                "proxies": names[k - 1:] + names[:k - 1],
                 "url": "https://www.gstatic.com/generate_204", "interval": 10,
             })
             listeners.append({
-                "name": f"in-{cc.lower()}2", "type": "vless", "listen": "0.0.0.0",
-                "port": 24000 + idx, "proxy": group2, "ws-path": f"/ws/{cc.lower()}2",
+                "name": f"in-{cc.lower()}{k}", "type": "vless", "listen": "0.0.0.0",
+                "port": 24000 + idx * 8 + (k - 2), "proxy": groupk,
+                "ws-path": f"/ws/{cc.lower()}{k}",
                 "allow-insecure": True,
-                "users": [{"username": cc.lower() + "2", "uuid": config["uuid"]}],
-            })
-            listeners.append({
-                "name": f"verify-{cc.lower()}2", "type": "socks", "listen": "0.0.0.0",
-                "port": 25000 + idx, "proxy": group2, "udp": True,
-                "users": [{"username": "verify", "password": config["controller_secret"]}],
+                "users": [{"username": cc.lower() + str(k), "uuid": config["uuid"]}],
             })
         meta[cc] = country_meta
     doc = {
@@ -342,6 +367,52 @@ def verify_country(cc, index, port=None):
     return result
 
 
+def caddy_text(config, countries):
+    routes = []
+    for idx, cc in enumerate(countries):
+        routes.append(f"""    @ws_{cc.lower()} path /ws/{cc.lower()} /ws/{cc.lower()}/*
+    handle @ws_{cc.lower()} {{
+        reverse_proxy core:{21000 + idx}
+    }}""")
+        for k in range(2, 7):
+            routes.append(f"""    @ws_{cc.lower()}{k} path /ws/{cc.lower()}{k} /ws/{cc.lower()}{k}/*
+    handle @ws_{cc.lower()}{k} {{
+        reverse_proxy core:{24000 + idx * 8 + (k - 2)}
+    }}""")
+    site = config.get("caddy_site") or ":8080"
+    body = "\n".join(routes) + """
+    handle {
+        reverse_proxy app:8080
+    }
+    encode gzip
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        -Server
+    }
+"""
+    # The admin endpoint is only reachable inside the Compose network;
+    # it is never published on the host.
+    return "{\n    admin 0.0.0.0:2019\n}\n" + site + " {\n" + body + "}\n"
+
+
+def sync_caddy(config, countries):
+    """Keep web routing in step with the mined countries and node count."""
+    text = caddy_text(config, countries)
+    try:
+        (DATA / "Caddyfile").write_text(text, encoding="utf-8")
+    except Exception as e:
+        print("caddyfile write failed:", e, flush=True)
+    try:
+        req = urllib.request.Request(
+            "http://web:2019/load", data=text.encode(), method="POST",
+            headers={"Content-Type": "text/caddyfile"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read()
+    except Exception as e:
+        print("caddy reload deferred:", e, flush=True)
+
+
 def refresh(reason="scheduled"):
     if not refresh_lock.acquire(blocking=False):
         return {"ok": False, "error": "refresh already running"}
@@ -349,8 +420,19 @@ def refresh(reason="scheduled"):
     try:
         config = cfg()
         rows = fetch_gateways()
-        selected = select_gateways(rows, config["countries"], min(8, int(config["per_country"]) * 2))
-        doc, meta = build_mihomo(selected, config)
+        # Configured countries keep their order; any other country present
+        # in the volunteer list is discovered automatically so new exits
+        # are mined without editing the configuration.
+        counts = {}
+        for row in rows:
+            cc = (row.get("CountryShort") or "").strip().upper()
+            if len(cc) == 2:
+                counts[cc] = counts.get(cc, 0) + 1
+        extras = sorted((cc for cc in counts if cc not in config["countries"]),
+                        key=lambda cc: -counts[cc])
+        countries = (list(config["countries"]) + extras)[:40]
+        selected = select_gateways(rows, countries, min(10, int(config["per_country"]) * 2 + 2))
+        doc, meta = build_mihomo(selected, config, countries)
         if not doc["proxies"]:
             raise RuntimeError("no usable gateways selected; keeping previous config")
         def publish(document):
@@ -379,19 +461,27 @@ def refresh(reason="scheduled"):
         publish(doc)
         # Phase 2: test every candidate line, keep verified residential exits first.
         jobs = []
-        for idx, cc in enumerate(config["countries"]):
+        for idx, cc in enumerate(countries):
             for n, row in enumerate(selected.get(cc, [])):
                 jobs.append((cc, idx, n, row))
         def check(job):
             cc, idx, n, row = job
-            return cc, n, verify_country(cc, idx, port=23000 + idx * 10 + n)
+            ver = verify_country(cc, idx, port=23000 + idx * 10 + n)
+            if not ver.get("ok"):
+                # Volunteer tunnels often fail the first TLS handshake
+                # while still warming up; one retry rescues real lines.
+                time.sleep(3)
+                retry = verify_country(cc, idx, port=23000 + idx * 10 + n)
+                if retry.get("ok"):
+                    ver = retry
+            return cc, n, ver
         results = {}
         if jobs:
             with ThreadPoolExecutor(max_workers=10) as pool:
                 for cc, n, ver in pool.map(check, jobs):
                     results.setdefault(cc, {})[n] = ver
         filtered = {}
-        for cc in config["countries"]:
+        for cc in countries:
             ranked = []
             for n, row in enumerate(selected.get(cc, [])):
                 ver = (results.get(cc) or {}).get(n, {})
@@ -402,11 +492,15 @@ def refresh(reason="scheduled"):
                 row["_verification"] = ver
                 ranked.append((quality, row))
             ranked.sort(key=lambda x: x[0], reverse=True)
-            good = [row for quality, row in ranked if quality >= 100]
+            # A verified line stays even with a high fraud score; the
+            # score only ranks lines. Keeping dead lines ahead of a
+            # verified one would break the fallback group.
+            good = [row for _, row in ranked if (row.get("_verification") or {}).get("ok")]
             filtered[cc] = (good or [row for _, row in ranked])[:int(config["per_country"])]
         selected = filtered
-        doc, meta = build_mihomo(selected, config)
-        for cc in config["countries"]:
+        doc, meta = build_mihomo(selected, config, countries)
+        sync_caddy(config, countries)
+        for cc in countries:
             for item, row in zip(meta.get(cc, []), selected.get(cc, [])):
                 item["verification"] = row.get("_verification") or {}
         publish(doc)
@@ -415,20 +509,24 @@ def refresh(reason="scheduled"):
             if not meta.get(cc):
                 return cc, {"ok": False, "checked_at": int(time.time()),
                             "error": "no gateway available"}
+            if not any((g.get("verification") or {}).get("ok") for g in meta[cc]):
+                return cc, {"ok": False, "checked_at": int(time.time()),
+                            "error": "no verified gateway this round"}
             verification = {}
-            for attempt in range(3):
+            for attempt in range(2):
                 verification = verify_country(cc, idx)
                 if verification.get("ok"):
                     break
                 time.sleep(5)
             return cc, verification
-        countries = {}
+        country_state = {}
         with ThreadPoolExecutor(max_workers=6) as pool:
-            for cc, verification in pool.map(check_group, enumerate(config["countries"])):
-                countries[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": FLAG.get(cc, ""),
-                                 "gateways": meta.get(cc, []), "verification": verification}
+            for cc, verification in pool.map(check_group, enumerate(countries)):
+                country_state[cc] = {"name": COUNTRY_NAMES.get(cc, cc), "flag": flag(cc),
+                                     "gateways": meta.get(cc, []), "verification": verification}
         state = {"ok": True, "reason": reason, "updated_at": int(time.time()),
-                 "started_at": started, "source_rows": len(rows), "countries": countries}
+                 "started_at": started, "source_rows": len(rows),
+                 "countries_order": countries, "countries": country_state}
         save_json(STATE_PATH, state)
         return state
     except Exception as e:
@@ -450,19 +548,32 @@ def public_base(config):
 
 
 def node_name(cc, suffix=""):
-    return f"{FLAG.get(cc, '')} {COUNTRY_NAMES.get(cc, cc)}家宽{suffix}".strip()
+    return f"{flag(cc)} {COUNTRY_NAMES.get(cc, cc)}家宽{suffix}".strip()
+
+
+def effective_countries(config, state):
+    order = state.get("countries_order") or []
+    return order if order else list(config["countries"])
 
 
 def subscription_nodes(config):
     state = load_json(STATE_PATH, {})
     nodes = []
-    for cc in config["countries"]:
-        gateways = ((state.get("countries") or {}).get(cc) or {}).get("gateways") or []
-        if state.get("countries") and not gateways:
+    for cc in effective_countries(config, state):
+        item = (state.get("countries") or {}).get(cc) or {}
+        gateways = item.get("gateways") or []
+        if not gateways:
             continue
-        nodes.append((cc, ""))
-        if len(gateways) >= 2 and ((gateways[1].get("verification") or {}).get("ok")):
-            nodes.append((cc, "2"))
+        group_ver = item.get("verification") or {}
+        first_ver = (gateways[0].get("verification") or {}) if gateways else {}
+        # Only verified exits enter the subscription, and a datacenter
+        # exit is never presented as a residential node.
+        if (group_ver.get("ok") or first_ver.get("ok")) and group_ver.get("is_residential") is not False:
+            nodes.append((cc, ""))
+        for k in range(2, min(len(gateways), 6) + 1):
+            ver = gateways[k - 1].get("verification") or {}
+            if ver.get("ok") and ver.get("is_residential") is not False:
+                nodes.append((cc, str(k)))
     return nodes
 
 
@@ -510,7 +621,7 @@ def session_value(config):
 
 def dashboard(config, state, is_admin):
     cards = []
-    for cc in config["countries"]:
+    for cc in effective_countries(config, state):
         item = (state.get("countries") or {}).get(cc, {})
         ver = item.get("verification") or {}
         gateways = item.get("gateways") or []
@@ -525,7 +636,7 @@ def dashboard(config, state, is_admin):
                       f" · 延迟 {ver.get('delay_ms') or '-'}ms")
             if ver.get("is_residential") is not None:
                 detail += f" · 住宅 {ver['is_residential']} · 欺诈分 {ver.get('fraud_score')}"
-        cards.append(f"""<section class=card><div class=head><h2>{FLAG.get(cc,'')} {COUNTRY_NAMES.get(cc,cc)}</h2>
+        cards.append(f"""<section class=card><div class=head><h2>{flag(cc)} {COUNTRY_NAMES.get(cc,cc)}</h2>
         <span class="badge {cls}">{status}</span></div><p>{html.escape(detail or '等待本轮端到端验证')}</p>
         <ul>{rows or '<li>本轮没有合格网关，不用别国顶替</li>'}</ul></section>""")
     updated = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state.get("updated_at", 0))) if state.get("updated_at") else "尚未完成"
@@ -640,6 +751,11 @@ def main():
         doc, _ = build_mihomo({}, config)
         MIHOMO_PATH.write_text(json.dumps(doc), encoding="utf-8")
         os.chmod(MIHOMO_PATH, 0o600)
+    try:
+        state = load_json(STATE_PATH, {})
+        sync_caddy(cfg(), effective_countries(cfg(), state))
+    except Exception as e:
+        print("initial caddy sync deferred:", e, flush=True)
     threading.Thread(target=scheduler, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 

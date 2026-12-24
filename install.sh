@@ -19,7 +19,7 @@ usage() {
   --domain 域名          使用自己的域名（推荐，自动 HTTPS）
   --ip                   没有域名，使用 VPS 公网 IP
   --countries 列表       国家代码，逗号分隔，如 JP,KR,US,TH,VN
-  --per-country 数字     每国保留线路数，默认 4
+  --per-country 数字     每国保留线路数，默认 6
   --refresh 数字         拉新间隔分钟，默认 45
   --behind-proxy         已有 Nginx/Caddy 时使用，只监听本机端口
   --port 数字            IP 模式或反代模式的本机端口
@@ -141,7 +141,7 @@ fi
 [ -n "$COUNTRIES" ] || COUNTRIES="$(ask '要挖哪些国家？输入代码，逗号分隔' 'JP,KR,US,TH,VN')"
 COUNTRIES="$(printf '%s' "$COUNTRIES" | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]' | sed 's/,,*/,/g;s/^,//;s/,$//')"
 [[ "$COUNTRIES" =~ ^[A-Z]{2}(,[A-Z]{2})*$ ]] || die "国家列表格式不正确：$COUNTRIES"
-[ -n "$PER_COUNTRY" ] || PER_COUNTRY="$(ask '每个国家保留几条线路' '4')"
+[ -n "$PER_COUNTRY" ] || PER_COUNTRY="$(ask '每个国家保留几条线路' '6')"
 [ -n "$REFRESH_MINUTES" ] || REFRESH_MINUTES="$(ask '每隔多少分钟拉新换血' '45')"
 [[ "$PER_COUNTRY" =~ ^[1-8]$ ]] || die "每国线路数请输入 1-8"
 [[ "$REFRESH_MINUTES" =~ ^[0-9]+$ ]] && [ "$REFRESH_MINUTES" -ge 5 ] || die "拉新间隔至少 5 分钟"
@@ -167,8 +167,9 @@ echo "模式：$([ "$BEHIND_PROXY" = 1 ] && echo "本机反代 127.0.0.1:$WEB_PO
 if [ "$ASSUME_YES" != 1 ]; then ask_yes_no "确认开始安装吗" y || exit 0; fi
 
 mkdir -p data
+if [ "$USE_DOMAIN" = 1 ] && [ "$BEHIND_PROXY" != 1 ]; then CADDY_SITE="$DOMAIN"; else CADDY_SITE=":8080"; fi
 PUBLIC_HOST="$PUBLIC_HOST" PUBLIC_SCHEME="$PUBLIC_SCHEME" PUBLIC_PORT="$PUBLIC_PORT" \
-COUNTRIES="$COUNTRIES" PER_COUNTRY="$PER_COUNTRY" REFRESH_MINUTES="$REFRESH_MINUTES" \
+COUNTRIES="$COUNTRIES" PER_COUNTRY="$PER_COUNTRY" REFRESH_MINUTES="$REFRESH_MINUTES" CADDY_SITE="$CADDY_SITE" \
 ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 <<'PY'
 import hashlib,json,os,secrets,uuid
 path='data/config.json'
@@ -177,7 +178,8 @@ except Exception: cfg={}
 cfg.update({
  'public_host':os.environ['PUBLIC_HOST'],'public_scheme':os.environ['PUBLIC_SCHEME'],
  'public_port':int(os.environ['PUBLIC_PORT']),'countries':os.environ['COUNTRIES'].split(','),
- 'per_country':int(os.environ['PER_COUNTRY']),'refresh_minutes':int(os.environ['REFRESH_MINUTES'])})
+ 'per_country':int(os.environ['PER_COUNTRY']),'refresh_minutes':int(os.environ['REFRESH_MINUTES']),
+ 'caddy_site':os.environ.get('CADDY_SITE') or ':8080'})
 cfg.setdefault('uuid',str(uuid.uuid4()))
 cfg.setdefault('sub_token',secrets.token_urlsafe(24))
 cfg.setdefault('controller_secret',secrets.token_urlsafe(32))
@@ -198,10 +200,11 @@ for i,cc in enumerate(countries):
     routes.append(f"""    @ws_{cc.lower()} path /ws/{cc.lower()} /ws/{cc.lower()}/*
     handle @ws_{cc.lower()} {{
         reverse_proxy core:{21000+i}
-    }}
-    @ws_{cc.lower()}2 path /ws/{cc.lower()}2 /ws/{cc.lower()}2/*
-    handle @ws_{cc.lower()}2 {{
-        reverse_proxy core:{24000+i}
+    }}""")
+    for k in range(2,7):
+        routes.append(f"""    @ws_{cc.lower()}{k} path /ws/{cc.lower()}{k} /ws/{cc.lower()}{k}/*
+    handle @ws_{cc.lower()}{k} {{
+        reverse_proxy core:{24000+i*8+(k-2)}
     }}""")
 body='\n'.join(routes)+"""
     handle {
@@ -214,11 +217,9 @@ body='\n'.join(routes)+"""
         -Server
     }
 """
-if use_domain and not behind:
-    text=f"{domain} {{\n{body}}}\n"
-else:
-    text=f":8080 {{\n{body}}}\n"
-open('Caddyfile','w').write(text)
+site=domain if (use_domain and not behind) else ":8080"
+text="{\n    admin 0.0.0.0:2019\n}\n"+f"{site} {{\n{body}}}\n"
+open('data/Caddyfile','w').write(text)
 PY
 
 if [ "$BEHIND_PROXY" = 1 ]; then
