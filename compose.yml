@@ -1,6 +1,16 @@
+# 家宽云 compose
+# 端口映射与 install.sh 写出的 .env 对齐，三种模式：
+#   域名模式：WEB_PORT=80 -> 容器 8080，HTTPS_PORT=443 -> 容器 8443
+#             （Caddyfile 全局 http_port 8080 / https_port 8443，容器内不用特权端口）
+#   IP 模式：  WEB_PORT=用户选的端口（默认 80，被占时选备选如 8080）-> 8080；
+#             HTTPS 只绑本机 18443 -> 8443，不对外
+#   反代模式：WEB_BIND=127.0.0.1，WEB_PORT=本机监听端口（默认 18082）-> 8080；
+#             HTTPS 只绑本机 18443 -> 8443，由用户已有的 Nginx/Caddy 转发进来
+# 资源限制按 1 核 1G 的小机器对齐：512+256+128=896M，合计不到 1G。
 services:
   core:
-    image: metacubex/mihomo:latest
+    # 锁定具体版本，避免 latest 悄悄升级出问题；升级方法见 README「更新」。
+    image: metacubex/mihomo:v1.19.36
     container_name: jiakuanyun-core
     restart: unless-stopped
     entrypoint: ["/bin/sh", "-c", "while [ ! -f /data/mihomo.yaml ]; do sleep 1; done; exec /mihomo -d /data -f /data/mihomo.yaml"]
@@ -8,8 +18,21 @@ services:
       - ./data:/data
     expose:
       - "9090"
-    mem_limit: 2g
-    cpus: 2.0
+    mem_limit: 512m
+    cpus: 1.0
+    # 用户态 OpenVPN 不需要 tun、不需要任何 capability。
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # 9090 控制接口带 secret 鉴权、镜像里也没有 curl，所以只查进程是否已起来
+      # （entrypoint 在等 app 生成 mihomo.yaml 期间 mihomo 进程不存在，正好区分）。
+      # 注意：不要让 app depends_on core 的 service_healthy——首次启动时
+      # mihomo.yaml 是 app 生成的，app 等 core 健康、core 等 app 生成文件会死锁。
+      test: ["CMD-SHELL", "pidof mihomo >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
@@ -19,21 +42,38 @@ services:
     image: jiakuanyun-app:latest
     container_name: jiakuanyun-app
     restart: unless-stopped
-    depends_on: [core]
+    depends_on:
+      core:
+        # 只等 core 容器启动，不等它健康（原因见 core healthcheck 注释，避免首次启动死锁）。
+        condition: service_started
     volumes:
       - ./data:/data
     expose: ["8080"]
-    mem_limit: 512m
-    cpus: 1.0
+    mem_limit: 256m
+    cpus: 0.5
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # /health 在 HTTP 服务起来后就返回 ok，不等第一次挖矿完成，所以 start_period 不用太长。
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
 
   web:
-    image: caddy:2-alpine
+    # 锁定具体版本；升级方法见 README「更新」。
+    image: caddy:2.11.9-alpine
     container_name: jiakuanyun-web
     restart: unless-stopped
-    depends_on: [app, core]
+    depends_on:
+      app:
+        condition: service_healthy
+      core:
+        condition: service_started
     ports:
       - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-80}:8080"
       - "${HTTPS_BIND:-0.0.0.0}:${HTTPS_PORT:-443}:8443"
@@ -42,11 +82,26 @@ services:
       - ./data:/srv-data:ro
       - caddy-data:/data
       - caddy-config:/config
-    mem_limit: 256m
+    mem_limit: 128m
     cpus: 0.5
+    # Caddy 在容器内绑 8080/8443 非特权端口，不需要 NET_BIND_SERVICE。
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # 查 Caddy admin 接口（Caddyfile 里 admin 0.0.0.0:2019）；
+      # 不查 8080 是因为域名模式下 http 会 308 跳 https，wget 会误判不健康。
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2019/config/ >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
+
+# 说明：没有加 read_only。三个容器都要写卷（app/core 写 ./data，web 写 caddy-data/config），
+# 虽然理论上配 tmpfs 可以只读根文件系统，但没在真机上验证过，怕小白装完容器起不来；
+# cap_drop ALL + no-new-privileges 已经去掉主要风险，后续验证后再考虑 read_only。
 
 volumes:
   caddy-data:

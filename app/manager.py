@@ -83,50 +83,106 @@ def load_json(path, default):
 
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.chmod(tmp, 0o600)
+    tmp = path.with_suffix(path.suffix + f".tmp-{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(value, ensure_ascii=False, indent=2))
     tmp.replace(path)
+
+
+_config_lock = threading.Lock()
+
+
+def update_config(mutator):
+    """Read-modify-write config.json under a lock, merging only the
+    fields the mutator touches, so a concurrent install.sh re-run is
+    not clobbered by a refresh that loaded config minutes ago."""
+    with _config_lock:
+        fresh = load_json(CONFIG_PATH, {})
+        if not isinstance(fresh, dict):
+            fresh = {}
+        mutator(fresh)
+        save_json(CONFIG_PATH, fresh)
+        return fresh
+
+
+def _as_int(value, default, lo=None, hi=None):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return default
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
+    return value
 
 
 def cfg():
     c = load_json(CONFIG_PATH, {})
+    if not isinstance(c, dict):
+        c = {}
+    # Secrets must come from install.sh. Missing/known-default values
+    # mean config is lost or corrupt: refuse to serve a guessable
+    # subscription instead of silently falling back to change-me.
+    if (not c.get("sub_token") or c.get("sub_token") == "change-me"
+            or not c.get("uuid") or c.get("uuid") == "00000000-0000-4000-8000-000000000000"
+            or not c.get("controller_secret") or c.get("controller_secret") == "change-me"):
+        raise RuntimeError(
+            "config.json missing or corrupt (no valid uuid/sub_token/"
+            "controller_secret). Re-run install.sh to repair; your old "
+            "subscription stays invalid until then.")
     c.setdefault("public_host", "127.0.0.1")
-    c.setdefault("public_scheme", "http")
-    c.setdefault("public_port", 80)
-    c.setdefault("countries", ["JP", "KR", "US", "TH", "VN"])
-    c.setdefault("per_country", 4)
-    c.setdefault("refresh_minutes", 45)
+    if c.get("public_scheme") not in ("http", "https"):
+        c["public_scheme"] = "http"
+    c["public_port"] = _as_int(c.get("public_port"), 80, 1, 65535)
+    countries = c.get("countries")
+    if not isinstance(countries, list) or not countries:
+        countries = ["JP", "KR", "US", "TH", "VN"]
+    seen = []
+    for cc in countries:
+        cc = str(cc).strip().upper()
+        if len(cc) == 2 and cc.isalpha() and cc not in seen:
+            seen.append(cc)
+    c["countries"] = seen[:15] or ["JP", "KR", "US", "TH", "VN"]
+    c["per_country"] = _as_int(c.get("per_country"), 6, 1, 6)
+    c["refresh_minutes"] = _as_int(c.get("refresh_minutes"), 45, 5, 10080)
+    # Only mine countries the user picked. Auto-discovery of every
+    # country in the volunteer list (up to 40) overwhelmed 1C1G boxes
+    # and flooded subscriptions with countries nobody asked for.
+    c.setdefault("auto_discover_countries", False)
+    c["max_countries"] = _as_int(c.get("max_countries"), 12, 1, 40)
     # Pool A verification cache: a gateway that already verified OK is
     # not re-dialled every round (only new/unverified candidates are),
     # until its result ages out and it gets a spot re-check. Failed
     # gateways cool down briefly instead of dragging every round.
-    c.setdefault("verify_cache_hours", 1)
-    c.setdefault("verify_fail_cooldown_minutes", 45)
-    c.setdefault("verify_cache_keep_days", 7)
-    c.setdefault("verify_concurrency", 24)
-    c.setdefault("verify_timeout_seconds", 10)
-    c.setdefault("uuid", "00000000-0000-4000-8000-000000000000")
-    c.setdefault("sub_token", "change-me")
-    c.setdefault("controller_secret", "change-me")
+    c["verify_cache_hours"] = _as_int(c.get("verify_cache_hours"), 1, 1, 168)
+    c["verify_fail_cooldown_minutes"] = _as_int(
+        c.get("verify_fail_cooldown_minutes"), 45, 1, 10080)
+    c["verify_cache_keep_days"] = _as_int(c.get("verify_cache_keep_days"), 7, 1, 90)
+    c["verify_concurrency"] = _as_int(c.get("verify_concurrency"), 12, 1, 64)
+    c["verify_timeout_seconds"] = _as_int(c.get("verify_timeout_seconds"), 10, 3, 60)
+    c["probe_cache_seconds"] = _as_int(c.get("probe_cache_seconds"), 120, 30, 3600)
     c.setdefault("admin_password_hash", "")
+    # Session version: bumped when the admin password changes so old
+    # cookies stop working.
+    c["session_version"] = _as_int(c.get("session_version"), 1, 1)
     # Pool B (Cloudflare borrowed exit) is opt-in: pool_mode "ab" enables
     # it, "a" (default) runs pool A only. Old configs without pool_mode
     # keep their previous behaviour: CF credentials present = enabled.
     # Credentials stay in config.json only.
-    c.setdefault("cf_account_id", "")
-    c.setdefault("cf_api_token", "")
-    c.setdefault("cf_pages_project", "")
-    c.setdefault("cf_pages_host", "")
-    c.setdefault("cf_proxyip", "")
-    c.setdefault("cf_deployed_at", 0)
-    c.setdefault("cf_blocked_at", 0)
+    for key in ("cf_account_id", "cf_api_token", "cf_pages_project",
+                "cf_pages_host", "cf_proxyip"):
+        if not isinstance(c.get(key), str):
+            c[key] = ""
+    c["cf_deployed_at"] = _as_int(c.get("cf_deployed_at"), 0, 0)
+    c["cf_blocked_at"] = _as_int(c.get("cf_blocked_at"), 0, 0)
     # Low-risk deploy discipline (deploy once, change rarely): editing
     # variables and redeploying is the action Cloudflare's abuse system
     # has been observed to block, so redeploys are throttled and any
     # refusal stops further attempts for a cooldown period.
-    c.setdefault("cf_redeploy_min_hours", 24)
-    c.setdefault("cf_block_cooldown_days", 7)
+    c["cf_redeploy_min_hours"] = _as_int(c.get("cf_redeploy_min_hours"), 24, 0, 720)
+    c["cf_block_cooldown_days"] = _as_int(c.get("cf_block_cooldown_days"), 7, 0, 90)
     if c.get("pool_mode") not in ("a", "ab"):
         c["pool_mode"] = "ab" if (c["cf_account_id"] and c["cf_api_token"]) else "a"
     return c
@@ -456,9 +512,12 @@ def cached_verification(cache, key, config, now):
     recently failed line that should not be retried yet.
     """
     entry = cache.get(key)
-    if not isinstance(entry, dict) or not entry.get("checked_at"):
+    if not isinstance(entry, dict):
         return None, "new"
-    age = now - int(entry["checked_at"])
+    checked = _as_int(entry.get("checked_at"), 0, 0)
+    if not checked or checked > now + 300:
+        return None, "new"
+    age = now - checked
     if entry.get("ok"):
         if age < int(config.get("verify_cache_hours") or 1) * 3600:
             return {**entry, "cached": True}, "ok"
@@ -469,9 +528,11 @@ def cached_verification(cache, key, config, now):
 
 
 def prune_verify_cache(cache, config, now):
-    keep = int(config.get("verify_cache_keep_days") or 7) * 86400
+    keep = _as_int(config.get("verify_cache_keep_days"), 7, 1) * 86400
     return {k: v for k, v in cache.items()
-            if isinstance(v, dict) and now - int(v.get("checked_at") or 0) < keep}
+            if isinstance(v, dict)
+            and 0 < _as_int(v.get("checked_at"), 0, 0) <= now + 300
+            and now - _as_int(v.get("checked_at"), 0, 0) < keep}
 
 
 def caddy_text(config, countries):
@@ -498,16 +559,23 @@ def caddy_text(config, countries):
         -Server
     }
 """
+    # Compose maps host 80->8080 and 443->8443, so Caddy must listen
+    # on 8080/8443 inside the container in BOTH modes. Without these
+    # globals a domain site listens on container 80/443, which nothing
+    # forwards to: site unreachable and ACME never completes.
     # The admin endpoint is only reachable inside the Compose network;
     # it is never published on the host.
-    return "{\n    admin 0.0.0.0:2019\n}\n" + site + " {\n" + body + "}\n"
+    return ("{\n    admin 0.0.0.0:2019\n    http_port 8080\n"
+            "    https_port 8443\n}\n" + site + " {\n" + body + "}\n")
 
 
 def sync_caddy(config, countries):
     """Keep web routing in step with the mined countries and node count."""
     text = caddy_text(config, countries)
     try:
-        (DATA / "Caddyfile").write_text(text, encoding="utf-8")
+        tmp = DATA / f"Caddyfile.tmp-{secrets.token_hex(4)}"
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(DATA / "Caddyfile")
     except Exception as e:
         print("caddyfile write failed:", e, flush=True)
     try:
@@ -570,7 +638,8 @@ def cf_screen(ips):
         except Exception:
             continue
         for row in rows:
-            if row.get("status") == "success" and row.get("hosting") is False:
+            if (row.get("status") == "success" and row.get("hosting") is False
+                    and row.get("proxy") is not True):
                 kept[row["query"]] = row
     return kept
 
@@ -580,7 +649,7 @@ def cf_trace_verify(ip):
     started = time.time()
     try:
         out = subprocess.run(
-            ["curl", "-sk", "--noproxy", "*", "--max-time", "12",
+            ["curl", "-s", "--noproxy", "*", "--max-time", "12",
              "--resolve", f"{CF_TRACE_HOST}:443:{ip}",
              f"https://{CF_TRACE_HOST}/cdn-cgi/trace"],
             capture_output=True, text=True, timeout=20)
@@ -621,7 +690,7 @@ def cf_mine(config):
                 "asn": info.get("as") or "", "hosting": False,
                 "proxy_flag": bool(info.get("proxy")),
                 "delay_ms": ver["delay_ms"], "checked_at": int(time.time())}
-    with ThreadPoolExecutor(max_workers=24) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         for node in pool.map(check, ordered[:80]):
             if node:
                 nodes.append(node)
@@ -660,7 +729,9 @@ def cf_mine(config):
 
 
 class CfApiError(RuntimeError):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def cf_api(config, method, path, payload=None, raw=None, content_type=None):
@@ -681,7 +752,8 @@ def cf_api(config, method, path, payload=None, raw=None, content_type=None):
             body = json.loads(e.read().decode())
         except Exception:
             body = {}
-        raise CfApiError(f"HTTP {e.code}: {body.get('errors') or 'request failed'}")
+        raise CfApiError(f"HTTP {e.code}: {body.get('errors') or 'request failed'}",
+                         status=e.code)
     if body.get("success") is False:
         raise CfApiError(f"api refused: {body.get('errors')}")
     return body
@@ -689,7 +761,8 @@ def cf_api(config, method, path, payload=None, raw=None, content_type=None):
 
 def _cf_pages_env(config, proxyip):
     return {"UUID": {"type": "plain_text", "value": config["uuid"]},
-            "PROXYIP": {"type": "plain_text", "value": proxyip}}
+            "PROXYIP": {"type": "plain_text", "value": proxyip},
+            "JIAKUANYUN": {"type": "plain_text", "value": "1"}}
 
 
 def cf_deploy(config, proxyip):
@@ -709,13 +782,19 @@ def cf_deploy(config, proxyip):
     unverified and could silently become datacenter or another country.
     """
     account = config["cf_account_id"]
-    name = config.get("cf_pages_project") or "home-relay"
+    name = config.get("cf_pages_project") or ""
+    if not name:
+        # Unique per instance: a fixed "home-relay" collides with the
+        # user's own projects and with other jiakuanyun instances
+        # sharing one CF account, and deploying would overwrite them.
+        name = "home-relay-" + secrets.token_hex(3)
+        config["cf_pages_project"] = name
     base = f"/accounts/{account}/pages/projects"
     project = None
     try:
         project = cf_api(config, "GET", f"{base}/{name}").get("result") or {}
     except CfApiError as e:
-        if "HTTP 404" not in str(e):
+        if e.status != 404:
             raise
     if project is None:
         env = _cf_pages_env(config, proxyip)
@@ -732,10 +811,24 @@ def cf_deploy(config, proxyip):
         production = configs.get("production") or {}
         env_vars = production.get("env_vars") or {}
         current = {k: (v or {}).get("value") for k, v in env_vars.items()}
+        # Ownership: only take over a project that is ours (marker env
+        # or same UUID). A same-named foreign project is never touched.
+        if current.get("JIAKUANYUN") != "1" and current.get("UUID") != config["uuid"]:
+            raise CfApiError(
+                f"Pages project {name} already exists and is not owned "
+                "by jiakuanyun; refusing to overwrite it. Change "
+                "cf_pages_project in data/config.json or use another "
+                "CF account.", status=409)
         if current.get("UUID") == config["uuid"] and current.get("PROXYIP") == proxyip:
-            # Already deployed exactly as wanted; touching it again is
-            # pure risk, so just hand back the existing host.
-            return project.get("subdomain") or f"{name}.pages.dev"
+            # Env already as wanted. Only skip deployment if a
+            # successful production deployment actually exists; a
+            # half-finished first deploy must be completed, not
+            # reported as online.
+            latest = project.get("latest_deployment") or {}
+            stage = ((latest.get("latest_stage") or {}).get("status")
+                     or latest.get("status") or "")
+            if stage == "success":
+                return project.get("subdomain") or f"{name}.pages.dev"
         merged = dict(env_vars)
         merged.update(_cf_pages_env(config, proxyip))
         deployment_config = {"env_vars": merged,
@@ -766,62 +859,111 @@ def cf_deploy(config, proxyip):
     return project.get("subdomain") or f"{name}.pages.dev"
 
 
-def cf_sync(config, pool_state):
+def _cf_front_door_alive(host):
+    """Probe the pages.dev front door itself. A deleted project or a
+    blocked front door must not stay "alive" just because the landing
+    IP still appears in this round's mining list."""
+    if not host:
+        return False
+    try:
+        req = urllib.request.Request(
+            f"https://{host}/", headers={"User-Agent": "jiakuanyun/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _cf_error_is_abuse(exc):
+    """Only abuse-style refusals earn the long cooldown. Credential
+    mistakes (401/403), ownership conflicts (409), CF 5xx and local
+    network failures must not lock pool B for a week."""
+    if isinstance(exc, CfApiError):
+        if exc.status in (401, 403, 404, 409):
+            return False
+        if exc.status and exc.status >= 500:
+            return False
+        text = str(exc).lower()
+        return any(k in text for k in
+                   ("abuse", "blocked", "1101", "suspended", "restricted"))
+    return False
+
+
+def cf_sync(config, pool_state, old_published=None):
     """Keep the front door pointed at a verified landing host.
 
     Low-risk rules, in order: a live landing is never changed; without
-    credentials nothing is deployed; after a refused deployment no new
+    credentials nothing is deployed; after an abuse refusal no new
     attempt is made for cf_block_cooldown_days; redeploys are at most
     one per cf_redeploy_min_hours. A temporarily offline pool B node is
-    always preferred over risking the Cloudflare account.
+    always preferred over risking the Cloudflare account. A mining
+    round that finds nothing keeps the previous published node instead
+    of yanking it from the subscription.
     """
     if not pool_b_enabled(config):
         return None
     nodes = pool_state.get("nodes") or []
-    if not nodes:
-        pool_state["deploy_status"] = "no_nodes"
-        return None
     now = int(time.time())
     current = config.get("cf_proxyip") or ""
     alive = next((n for n in nodes if n["proxyip"] == current), None)
-    if config.get("cf_pages_host") and alive:
-        pool_state["deploy_status"] = "alive"
+    if not nodes:
+        pool_state["deploy_status"] = "no_nodes"
+        if old_published and config.get("cf_pages_host"):
+            return old_published
         return alive
+    if config.get("cf_pages_host") and alive:
+        if _cf_front_door_alive(config["cf_pages_host"]):
+            pool_state["deploy_status"] = "alive"
+            return alive
+        pool_state["deploy_status"] = "front_door_down"
+        # Front door is gone but landing is fine: fall through to a
+        # redeploy of the SAME landing, still throttled below.
     if not (config.get("cf_account_id") and config.get("cf_api_token")):
         pool_state["deploy_status"] = "no_credentials"
-        return alive
-    blocked_at = int(config.get("cf_blocked_at") or 0)
-    cooldown = int(config.get("cf_block_cooldown_days") or 7) * 86400
+        return alive or old_published
+    blocked_at = _as_int(config.get("cf_blocked_at"), 0, 0)
+    cooldown = _as_int(config.get("cf_block_cooldown_days"), 7, 0) * 86400
     if blocked_at and now - blocked_at < cooldown:
         pool_state["deploy_status"] = "blocked_cooldown"
         pool_state["deploy_retry_after"] = blocked_at + cooldown
-        return None
-    deployed_at = int(config.get("cf_deployed_at") or 0)
-    min_interval = int(config.get("cf_redeploy_min_hours") or 24) * 3600
+        return old_published
+    deployed_at = _as_int(config.get("cf_deployed_at"), 0, 0)
+    min_interval = _as_int(config.get("cf_redeploy_min_hours"), 24, 0) * 3600
     if deployed_at and now - deployed_at < min_interval:
         pool_state["deploy_status"] = "throttled"
         pool_state["deploy_retry_after"] = deployed_at + min_interval
-        return None
+        return old_published
     # Highest score first (consumer ISP, exit == landing, no proxy flag),
     # lowest delay within that tier: the most stable landing available.
-    best = max(nodes, key=lambda n: (n.get("score", 0), -n.get("delay_ms", 999999)))
+    # If only the front door died, redeploy the same landing.
+    if alive and pool_state.get("deploy_status") == "front_door_down":
+        best = alive
+    else:
+        best = max(nodes, key=lambda n: (n.get("score", 0), -n.get("delay_ms", 999999)))
     try:
         host = cf_deploy(config, best["proxyip"])
     except Exception as e:
-        # Refused or failed: stop. No retry loop, no replacement project
-        # in a burst; the account owner decides after the cooldown.
-        config["cf_blocked_at"] = now
-        save_json(CONFIG_PATH, config)
-        pool_state["deploy_status"] = "blocked"
+        if _cf_error_is_abuse(e):
+            def mark_blocked(fresh):
+                fresh["cf_blocked_at"] = now
+            update_config(mark_blocked)
+            pool_state["deploy_status"] = "blocked"
+            pool_state["deploy_retry_after"] = now + cooldown
+            print("cf deploy refused (abuse), cooling down:", e, flush=True)
+        else:
+            pool_state["deploy_status"] = "deploy_error"
+            print("cf deploy failed (no cooldown):", e, flush=True)
         pool_state["deploy_error"] = str(e)[:300]
-        pool_state["deploy_retry_after"] = now + cooldown
-        print("cf deploy refused, cooling down:", e, flush=True)
-        return None
+        return old_published
+    def mark_deployed(fresh):
+        fresh["cf_pages_host"] = host
+        fresh["cf_proxyip"] = best["proxyip"]
+        fresh["cf_pages_project"] = config.get("cf_pages_project") or fresh.get("cf_pages_project", "")
+        fresh["cf_deployed_at"] = now
+        fresh["cf_blocked_at"] = 0
+    update_config(mark_deployed)
     config["cf_pages_host"] = host
     config["cf_proxyip"] = best["proxyip"]
-    config["cf_deployed_at"] = now
-    config["cf_blocked_at"] = 0
-    save_json(CONFIG_PATH, config)
     pool_state["deploy_status"] = "deployed"
     return best
 
@@ -835,6 +977,8 @@ def refresh(reason="scheduled"):
         return {"ok": False, "error": "refresh already running"}
     started = int(time.time())
     phases = {}
+    previous_doc = None
+    publish_fn = None
     def mark(name, since):
         phases[name] = round(time.time() - since, 1)
         return time.time()
@@ -842,17 +986,19 @@ def refresh(reason="scheduled"):
         phase_t = time.time()
         config = cfg()
         rows = fetch_gateways()
-        # Configured countries keep their order; any other country present
-        # in the volunteer list is discovered automatically so new exits
-        # are mined without editing the configuration.
-        counts = {}
-        for row in rows:
-            cc = (row.get("CountryShort") or "").strip().upper()
-            if len(cc) == 2:
-                counts[cc] = counts.get(cc, 0) + 1
-        extras = sorted((cc for cc in counts if cc not in config["countries"]),
-                        key=lambda cc: -counts[cc])
-        countries = (list(config["countries"]) + extras)[:40]
+        # Default: only the countries the user picked. Auto-discovery
+        # (opt-in, capped) adds other countries from the volunteer
+        # list; mining up to 40 countries overwhelmed 1C1G boxes.
+        countries = list(config["countries"])
+        if config.get("auto_discover_countries"):
+            counts = {}
+            for row in rows:
+                cc = (row.get("CountryShort") or "").strip().upper()
+                if len(cc) == 2:
+                    counts[cc] = counts.get(cc, 0) + 1
+            extras = sorted((cc for cc in counts if cc not in countries),
+                            key=lambda cc: -counts[cc])
+            countries = (countries + extras)[:config["max_countries"]]
         selected = select_gateways(rows, countries, min(10, int(config["per_country"]) * 2 + 2))
         doc, meta = build_mihomo(selected, config, countries)
         if not doc["proxies"]:
@@ -881,6 +1027,8 @@ def refresh(reason="scheduled"):
                 print("controller reload deferred:", last_error, flush=True)
             time.sleep(3)
 
+        previous_doc = load_json(MIHOMO_PATH, None)
+        publish_fn = publish
         publish(doc)
         phase_t = mark("publish_candidates", phase_t)
         # Phase 2: verify candidates, but only the ones that need it.
@@ -920,7 +1068,7 @@ def refresh(reason="scheduled"):
             return cc, n, key, ver
         fresh_ok = fresh_fail = 0
         if jobs:
-            workers = max(1, int(config.get("verify_concurrency") or 24))
+            workers = config["verify_concurrency"]
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for cc, n, key, ver in pool.map(check, jobs):
                     results.setdefault(cc, {})[n] = ver
@@ -955,7 +1103,8 @@ def refresh(reason="scheduled"):
                 quality = 0
                 if ver.get("ok"): quality += 100
                 if ver.get("is_residential") is True: quality += 30
-                if ver.get("fraud_score") is not None: quality -= min(float(ver["fraud_score"]), 100)
+                if ver.get("fraud_score") is not None:
+                    quality -= min(safe_num(ver["fraud_score"]), 100)
                 row["_verification"] = ver
                 ranked.append((quality, row))
             ranked.sort(key=lambda x: x[0], reverse=True)
@@ -1004,7 +1153,9 @@ def refresh(reason="scheduled"):
             if not pool_b_enabled(config):
                 raise _PoolBDisabled
             pool_state = cf_mine(config)
-            published = cf_sync(config, pool_state)
+            old_pool = (load_json(STATE_PATH, {}).get("cf_pool") or {})
+            published = cf_sync(config, pool_state,
+                                old_published=old_pool.get("published"))
             pool_state["published"] = published
             state["cf_pool"] = pool_state
             print("cf pool:", pool_state["candidates"], "candidates,",
@@ -1024,10 +1175,24 @@ def refresh(reason="scheduled"):
         save_json(STATE_PATH, state)
         return state
     except Exception as e:
+        # If candidates were already switched live and verification
+        # then blew up, put the previous verified config back instead
+        # of leaving unverified lines serving the subscription.
+        if previous_doc and publish_fn:
+            try:
+                publish_fn(previous_doc)
+                print("restored previous mihomo config after failure", flush=True)
+            except Exception as restore_error:
+                print("restore previous config failed:", restore_error, flush=True)
         old = load_json(STATE_PATH, {})
+        if not isinstance(old, dict):
+            old = {}
         old.update({"ok": False, "last_error": str(e)[:1000],
                     "last_error_at": int(time.time()), "reason": reason})
-        save_json(STATE_PATH, old)
+        try:
+            save_json(STATE_PATH, old)
+        except Exception as save_error:
+            print("state save failed:", save_error, flush=True)
         print("refresh failed:", e, flush=True)
         return old
     finally:
@@ -1060,13 +1225,16 @@ def subscription_nodes(config):
             continue
         group_ver = item.get("verification") or {}
         first_ver = (gateways[0].get("verification") or {}) if gateways else {}
-        # Only verified exits enter the subscription, and a datacenter
-        # exit is never presented as a residential node.
-        if (group_ver.get("ok") or first_ver.get("ok")) and group_ver.get("is_residential") is not False:
+        # Only verified residential exits enter the subscription.
+        # is_residential must be True: unknown (ippure query failed)
+        # is not good enough to present a line as residential.
+        if first_ver.get("ok") and first_ver.get("is_residential") is True:
+            nodes.append((cc, ""))
+        elif group_ver.get("ok") and group_ver.get("is_residential") is True:
             nodes.append((cc, ""))
         for k in range(2, min(len(gateways), 6) + 1):
             ver = gateways[k - 1].get("verification") or {}
-            if ver.get("ok") and ver.get("is_residential") is not False:
+            if ver.get("ok") and ver.get("is_residential") is True:
                 nodes.append((cc, str(k)))
     return nodes
 
@@ -1080,15 +1248,19 @@ def subscription_nodes(config):
 # so a transient hiccup does not delete a good line permanently.
 # Results are cached briefly so repeated subscription pulls (clients
 # auto-update) do not re-probe every time.
-_probe_cache = {"at": 0, "alive": {}}
+_probe_cache = {"at": 0, "alive": {}, "state_at": None}
 _probe_lock = threading.Lock()
+_probe_run_lock = threading.Lock()
 
 
 def _probe_line(cc, idx, suffix):
     # suffix "" is the country fallback group (socks 22000+idx).
     # Suffix k (2..6) is the fallback group starting at gateway index
     # k-1 (0-based); probing that gateway's own verify port
-    # (23000+idx*10+(k-1)) tells whether its first line is alive.
+    # (23000+idx*10+(k-1)) tells whether its first line is alive. If
+    # the first line is dead the fallback group may still serve via
+    # the next line, so a failed first probe gets one retry through
+    # the group port before the node is dropped.
     if suffix == "":
         port = 22000 + idx
     else:
@@ -1097,7 +1269,15 @@ def _probe_line(cc, idx, suffix):
         curl_via_socks(port, "https://www.gstatic.com/generate_204", timeout=6)
         return True
     except Exception:
-        return False
+        pass
+    if suffix:
+        try:
+            curl_via_socks(22000 + idx,
+                           "https://www.gstatic.com/generate_204", timeout=6)
+            return True
+        except Exception:
+            pass
+    return False
 
 
 def live_subscription_nodes(config):
@@ -1105,21 +1285,40 @@ def live_subscription_nodes(config):
     if not nodes:
         return nodes
     state = load_json(STATE_PATH, {})
+    if not isinstance(state, dict):
+        state = {}
     order = effective_countries(config, state)
-    ttl = max(30, int(config.get("probe_cache_seconds") or 120))
+    ttl = config["probe_cache_seconds"]
+    state_at = state.get("updated_at")
     now = time.time()
     with _probe_lock:
-        if now - _probe_cache["at"] < ttl and _probe_cache["alive"]:
+        if (now - _probe_cache["at"] < ttl and _probe_cache["alive"]
+                and _probe_cache["state_at"] == state_at):
             alive = _probe_cache["alive"]
-            return [(cc, suf) for cc, suf in nodes if alive.get((cc, suf), True)]
-    jobs = [(cc, order.index(cc) if cc in order else 0, suf) for cc, suf in nodes]
-    alive = {}
-    with ThreadPoolExecutor(max_workers=min(24, len(jobs))) as pool:
-        for (cc, suf), ok in zip(nodes, pool.map(lambda j: _probe_line(*j), jobs)):
-            alive[(cc, suf)] = ok
-    with _probe_lock:
-        _probe_cache["at"] = now
-        _probe_cache["alive"] = alive
+            live = [(cc, suf) for cc, suf in nodes if alive.get((cc, suf), True)]
+            # Cached all-dead must fall back too, never empty.
+            return live or nodes
+    # Singleflight: concurrent subscription pulls share one probe run.
+    with _probe_run_lock:
+        now = time.time()
+        with _probe_lock:
+            if (now - _probe_cache["at"] < ttl and _probe_cache["alive"]
+                    and _probe_cache["state_at"] == state_at):
+                alive = _probe_cache["alive"]
+                live = [(cc, suf) for cc, suf in nodes
+                        if alive.get((cc, suf), True)]
+                return live or nodes
+        jobs = [(cc, order.index(cc) if cc in order else 0, suf)
+                for cc, suf in nodes]
+        alive = {}
+        with ThreadPoolExecutor(max_workers=min(12, len(jobs))) as pool:
+            for (cc, suf), ok in zip(nodes,
+                                     pool.map(lambda j: _probe_line(*j), jobs)):
+                alive[(cc, suf)] = ok
+        with _probe_lock:
+            _probe_cache["at"] = now
+            _probe_cache["alive"] = alive
+            _probe_cache["state_at"] = state_at
     live = [(cc, suf) for cc, suf in nodes if alive.get((cc, suf))]
     # Never hand out an empty subscription because probing itself
     # failed (core down, network blip): fall back to verified list.
@@ -1186,6 +1385,10 @@ def clash_yaml(config):
                   "    tls: true", f"    servername: {host}",
                   "    network: ws", "    ws-opts:", "      path: /",
                   "      headers:", f"        Host: {host}"]
+    if not names:
+        # First mining round may not have finished; an empty proxy
+        # group makes some clients reject the whole subscription.
+        names = ["DIRECT"]
     lines += ["proxy-groups:", "  - name: 家宽云", "    type: select", "    proxies:"]
     lines += [f"      - {json.dumps(n, ensure_ascii=False)}" for n in names]
     lines += ["rules:", "  - MATCH,家宽云", ""]
@@ -1202,7 +1405,8 @@ def password_ok(password, encoded):
 
 
 def session_value(config):
-    msg = ("admin:" + config["sub_token"]).encode()
+    msg = (f"admin:v{config.get('session_version', 1)}:"
+           + config["sub_token"]).encode()
     return hmac.new(config["controller_secret"].encode(), msg, hashlib.sha256).hexdigest()
 
 
@@ -1229,6 +1433,13 @@ def sub_block(label, url, key):
     <div class=qr id=qr-{key} hidden>{svg}</div>"""
 
 
+def mask_ip(ip):
+    parts = str(ip or "").split(".")
+    if len(parts) == 4:
+        return f"{parts[0]}.{parts[1]}.*.*"
+    return "***"
+
+
 def dashboard(config, state, is_admin):
     cards = []
     for cc in effective_countries(config, state):
@@ -1238,11 +1449,12 @@ def dashboard(config, state, is_admin):
         status = "在线" if ver.get("ok") else ("待验证" if gateways else "暂无线路")
         cls = "ok" if ver.get("ok") else ("warn" if gateways else "bad")
         rows = "".join(
-            f"<li><code>{html.escape(g.get('ip',''))}</code><span>{html.escape((g.get('operator') or '')[:42])}</span>"
+            f"<li><code>{html.escape(g.get('ip','') if is_admin else mask_ip(g.get('ip','')))}</code><span>{html.escape((g.get('operator') or '')[:42])}</span>"
             f"<b>{g.get('speed_mbps',0)} Mbps</b></li>" for g in gateways)
         detail = ""
         if ver.get("exit_ip"):
-            detail = (f"出口 {html.escape(str(ver['exit_ip']))} · {html.escape(str(ver.get('org') or ''))}"
+            exit_ip = ver["exit_ip"] if is_admin else mask_ip(ver["exit_ip"])
+            detail = (f"出口 {html.escape(str(exit_ip))} · {html.escape(str(ver.get('org') or ''))}"
                       f" · 延迟 {ver.get('delay_ms') or '-'}ms")
             if ver.get("is_residential") is not None:
                 detail += f" · 住宅 {ver['is_residential']} · 欺诈分 {ver.get('fraud_score')}"
@@ -1261,6 +1473,9 @@ def dashboard(config, state, is_admin):
             "blocked": "部署被拒，冷却中",
             "blocked_cooldown": "部署被拒，冷却中",
             "no_credentials": "已挖到，未填 CF 账号",
+            "deploy_error": "部署失败，下一轮自动重试",
+            "front_door_down": "前台失效，等待重部署",
+            "no_nodes": "本轮没挖到可用落地",
         }.get(deploy_status, "已挖到，待部署前台")
         cls = "ok" if live else "warn"
         # Group exits by country, like pool A: one card per country.
@@ -1274,9 +1489,10 @@ def dashboard(config, state, is_admin):
         ordered_cc = sorted(groups, key=lambda cc: cc != published_cc)
         published_note = ""
         if live:
+            pub_ip = published.get("proxyip", "") if is_admin else mask_ip(published.get("proxyip", ""))
             published_note = (f"当前发布：{flag(published_cc)} "
                               f"{COUNTRY_NAMES.get(published_cc, published_cc)}"
-                              f"（{html.escape(str(published.get('proxyip', '')))}），"
+                              f"（{html.escape(str(pub_ip))}），"
                               "已进入订阅；其余国家为已验证出口。")
         cards.append(f"""<section class=card><div class=head><h2>☁️ CF借出口</h2>
         <span class="badge {cls}">{status}</span></div>
@@ -1294,7 +1510,7 @@ def dashboard(config, state, is_admin):
                 mark = (" · <span class=ok>发布中</span>"
                         if is_published
                         and n.get("proxyip") == published.get("proxyip") else "")
-                rows += (f"<li><code>{html.escape(n.get('exit_ip',''))}</code>"
+                rows += (f"<li><code>{html.escape(n.get('exit_ip','') if is_admin else mask_ip(n.get('exit_ip','')))}</code>"
                          f"<span>{html.escape((n.get('org') or '')[:42])}{mark}</span>"
                          f"<b>{n.get('delay_ms','-')}ms</b></li>")
             cards.append(f"""<section class=card><div class=head><h2>{flag(cc)} {COUNTRY_NAMES.get(cc, cc)} · CF借出口</h2>
@@ -1307,7 +1523,8 @@ def dashboard(config, state, is_admin):
         admin = f"""<section class=panel><h2>管理员</h2>
         {sub_block('小火箭订阅', base + '/sub/' + config['sub_token'], 'shadowrocket')}
         {sub_block('Clash Meta 订阅', base + '/clash/' + config['sub_token'], 'clash')}
-        <form method=post action=/admin/refresh><button>立即拉新换血</button></form></section>"""
+        <form method=post action=/admin/refresh><button>立即拉新换血</button></form>
+        <form method=post action=/admin/logout><button>退出登录</button></form></section>"""
     else:
         admin = """<section class=panel><h2>管理员登录</h2><form method=post action=/admin/login>
         <input type=password name=password placeholder=管理员密码 required><button>登录</button></form></section>"""
@@ -1354,11 +1571,33 @@ btn.textContent=el.hidden?'二维码':'收起二维码'}}
 </script></body></html>"""
 
 
+_login_failures = {}
+_login_lock = threading.Lock()
+
+
+def _login_blocked(ip):
+    now = time.time()
+    with _login_lock:
+        hits = [t for t in _login_failures.get(ip, []) if now - t < 600]
+        _login_failures[ip] = hits
+        return len(hits) >= 10
+
+
+def _login_failed(ip):
+    with _login_lock:
+        _login_failures.setdefault(ip, []).append(time.time())
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "jiakuanyun/1.0"
 
     def log_message(self, fmt, *args):
-        print(self.address_string(), fmt % args, flush=True)
+        # Never log subscription tokens: /sub/<token> and /clash/<token>
+        # in docker logs would hand the subscription to anyone who
+        # sees a log screenshot.
+        msg = fmt % args
+        msg = re.sub(r"/(sub|clash)/[^\s]+", r"/\1/<redacted>", msg)
+        print(self.address_string(), msg, flush=True)
 
     def send_body(self, body, status=200, content_type="text/html; charset=utf-8", headers=None):
         if isinstance(body, str):
@@ -1379,15 +1618,36 @@ class Handler(BaseHTTPRequestHandler):
         return bool(morsel and hmac.compare_digest(morsel.value, session_value(cfg())))
 
     def do_GET(self):
+        try:
+            self._get()
+        except Exception as e:
+            print("GET failed:", e, flush=True)
+            try:
+                self.send_body("服务暂时出错，请稍后重试。", 500,
+                               "text/plain; charset=utf-8")
+            except Exception:
+                pass
+
+    def _get(self):
         config, state = cfg(), load_json(STATE_PATH, {})
+        if not isinstance(state, dict):
+            state = {}
         path = urllib.parse.urlparse(self.path).path
         if path == "/health":
-            return self.send_body(json.dumps({"ok": True, "updated_at": state.get("updated_at")}),
-                                  content_type="application/json")
+            return self.send_body(json.dumps({
+                "ok": True,
+                "updated_at": state.get("updated_at"),
+                "last_error_at": state.get("last_error_at"),
+                "refreshing": refresh_lock.locked(),
+            }), content_type="application/json")
         if path == "/api/status":
-            return self.send_body(json.dumps(state, ensure_ascii=False), content_type="application/json")
+            if not self.is_admin():
+                return self.send_body("未登录", 403, "text/plain; charset=utf-8")
+            return self.send_body(json.dumps(state, ensure_ascii=False),
+                                  content_type="application/json")
         if path == "/sub/" + config["sub_token"]:
-            links = [vless_link(cc, config, suffix) for cc, suffix in live_subscription_nodes(config)]
+            links = [vless_link(cc, config, suffix)
+                     for cc, suffix in live_subscription_nodes(config)]
             node = cf_node(config)
             if node:
                 links.append(cf_vless_link(config, node))
@@ -1395,46 +1655,84 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_body(base64.b64encode(links.encode()).decode(),
                                   content_type="text/plain; charset=utf-8")
         if path == "/clash/" + config["sub_token"]:
-            return self.send_body(clash_yaml(config), content_type="text/yaml; charset=utf-8")
+            return self.send_body(clash_yaml(config),
+                                  content_type="text/yaml; charset=utf-8")
         if path == "/":
             return self.send_body(dashboard(config, state, self.is_admin()))
         return self.send_body("not found", 404, "text/plain")
 
     def do_POST(self):
+        try:
+            self._post()
+        except Exception as e:
+            print("POST failed:", e, flush=True)
+            try:
+                self.send_body("服务暂时出错，请稍后重试。", 500,
+                               "text/plain; charset=utf-8")
+            except Exception:
+                pass
+
+    def _post(self):
         config = cfg()
-        length = min(int(self.headers.get("Content-Length") or 0), 10000)
-        form = urllib.parse.parse_qs(self.rfile.read(length).decode())
-        if self.path == "/admin/login":
+        length = _as_int(self.headers.get("Content-Length"), 0, 0, 10000)
+        form = urllib.parse.parse_qs(
+            self.rfile.read(length).decode("utf-8", "ignore"))
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/admin/login":
+            ip = self.client_address[0]
+            if _login_blocked(ip):
+                return self.send_body("登录失败次数太多，请 10 分钟后再试。",
+                                      429, "text/plain; charset=utf-8")
             password = (form.get("password") or [""])[0]
             if password_ok(password, config["admin_password_hash"]):
-                cookie = f"jiakuanyun_admin={session_value(config)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800"
+                cookie = (f"jiakuanyun_admin={session_value(config)}; "
+                          "Path=/; HttpOnly; SameSite=Lax; Max-Age=604800")
                 if config["public_scheme"] == "https":
                     cookie += "; Secure"
-                return self.send_body("", 303, headers={"Location": "/", "Set-Cookie": cookie})
+                return self.send_body("", 303, headers={
+                    "Location": "/", "Set-Cookie": cookie})
+            _login_failed(ip)
+            time.sleep(1)
             return self.send_body("密码错误", 403, "text/plain; charset=utf-8")
-        if self.path == "/admin/refresh":
+        if path == "/admin/logout":
+            cookie = ("jiakuanyun_admin=; Path=/; HttpOnly; SameSite=Lax; "
+                      "Max-Age=0")
+            return self.send_body("", 303, headers={
+                "Location": "/", "Set-Cookie": cookie})
+        if path == "/admin/refresh":
             if not self.is_admin():
                 return self.send_body("未登录", 403, "text/plain; charset=utf-8")
-            threading.Thread(target=refresh, args=("manual",), daemon=True).start()
+            if refresh_lock.locked():
+                return self.send_body("正在刷新中，请稍等几分钟再看。",
+                                      200, "text/plain; charset=utf-8")
+            threading.Thread(target=refresh, args=("manual",),
+                             daemon=True).start()
             return self.send_body("", 303, headers={"Location": "/"})
         return self.send_body("not found", 404, "text/plain")
 
 
 def scheduler():
     while True:
-        refresh("scheduled")
-        minutes = max(5, int(cfg().get("refresh_minutes") or 45))
+        try:
+            refresh("scheduled")
+        except Exception as e:
+            # A dead scheduler thread would leave the site looking
+            # healthy while nodes silently stop updating.
+            print("scheduler round failed:", e, flush=True)
+        try:
+            minutes = cfg()["refresh_minutes"]
+        except Exception:
+            minutes = 45
         time.sleep(minutes * 60)
 
 
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
+    config = cfg()  # raises with a clear message if config is corrupt
     if not MIHOMO_PATH.exists():
         # A valid placeholder lets Mihomo start before the first refresh finishes.
-        config = cfg()
         doc, _ = build_mihomo({}, config)
-        MIHOMO_PATH.write_text(json.dumps(doc), encoding="utf-8")
-        os.chmod(MIHOMO_PATH, 0o600)
+        save_json(MIHOMO_PATH, doc)
     try:
         state = load_json(STATE_PATH, {})
         sync_caddy(cfg(), effective_countries(cfg(), state))

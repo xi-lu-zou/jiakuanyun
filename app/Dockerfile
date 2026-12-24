@@ -1,4 +1,4 @@
-FROM metacubex/mihomo:latest AS mihomo
+FROM metacubex/mihomo:v1.19.36 AS mihomo
 FROM python:3.12-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates tzdata \
