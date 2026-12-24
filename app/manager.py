@@ -15,6 +15,8 @@ import json
 import os
 import re
 import secrets
+import socket
+import ssl
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -98,6 +100,14 @@ def cfg():
     c.setdefault("sub_token", "change-me")
     c.setdefault("controller_secret", "change-me")
     c.setdefault("admin_password_hash", "")
+    # Pool B (Cloudflare borrowed exit). Credentials stay in config.json
+    # only; without them the miner still runs but deploys nothing.
+    c.setdefault("cf_account_id", "")
+    c.setdefault("cf_api_token", "")
+    c.setdefault("cf_pages_project", "")
+    c.setdefault("cf_pages_host", "")
+    c.setdefault("cf_proxyip", "")
+    c.setdefault("cf_deployed_at", 0)
     return c
 
 
@@ -413,6 +423,197 @@ def sync_caddy(config, countries):
         print("caddy reload deferred:", e, flush=True)
 
 
+# ---- Pool B: Cloudflare borrowed exit -------------------------------------
+# Public landing-pool domains resolve to many candidate hosts. Most are
+# datacenter machines; residential exits are screened out by checking the
+# ASN/hosting flags and then dialing through the candidate to a
+# Cloudflare-fronted trace endpoint, which reports the real exit.
+CF_POOL_DOMAINS = {
+    "HK": "ProxyIP.HK.CMLiussss.net", "SG": "ProxyIP.SG.CMLiussss.net",
+    "JP": "ProxyIP.JP.CMLiussss.net", "KR": "ProxyIP.KR.CMLiussss.net",
+    "TW": "ProxyIP.TW.CMLiussss.net", "US": "ProxyIP.US.CMLiussss.net",
+    "CA": "ProxyIP.CA.CMLiussss.net", "GB": "ProxyIP.GB.CMLiussss.net",
+    "DE": "ProxyIP.DE.CMLiussss.net", "FR": "ProxyIP.FR.CMLiussss.net",
+    "NL": "ProxyIP.NL.CMLiussss.net", "SE": "ProxyIP.SE.CMLiussss.net",
+    "RU": "ProxyIP.RU.CMLiussss.net", "LV": "ProxyIP.LV.CMLiussss.net",
+    "IN": "ProxyIP.IN.CMLiussss.net",
+}
+CF_TRACE_HOST = "www.cloudflare.com"
+
+
+def cf_resolve(domain):
+    try:
+        url = "https://dns.google/resolve?" + urllib.parse.urlencode(
+            {"name": domain, "type": "A"})
+        req = urllib.request.Request(url, headers={"User-Agent": "jiakuanyun/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode())
+        return [a["data"] for a in data.get("Answer", []) if a.get("type") == 1]
+    except Exception:
+        try:
+            return sorted({x[4][0] for x in socket.getaddrinfo(domain, 443, socket.AF_INET)})
+        except Exception:
+            return []
+
+
+def cf_screen(ips):
+    """Batch-check hosting flags; keep non-hosting candidates only."""
+    kept = {}
+    for i in range(0, len(ips), 100):
+        batch = ips[i:i + 100]
+        try:
+            body = json.dumps([{"query": ip, "fields":
+                                "status,query,countryCode,isp,org,as,hosting,proxy,mobile"}
+                               for ip in batch]).encode()
+            req = urllib.request.Request(
+                "http://ip-api.com/batch", data=body,
+                headers={"Content-Type": "application/json", "User-Agent": "jiakuanyun/1.0"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                rows = json.loads(resp.read().decode())
+        except Exception:
+            continue
+        for row in rows:
+            if row.get("status") == "success" and row.get("hosting") is False:
+                kept[row["query"]] = row
+    return kept
+
+
+def cf_trace_verify(ip):
+    """Dial through the candidate; the trace endpoint reports the exit."""
+    started = time.time()
+    try:
+        out = subprocess.run(
+            ["curl", "-sk", "--noproxy", "*", "--max-time", "12",
+             "--resolve", f"{CF_TRACE_HOST}:443:{ip}",
+             f"https://{CF_TRACE_HOST}/cdn-cgi/trace"],
+            capture_output=True, text=True, timeout=20)
+        fields = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+        if fields.get("ip") and fields.get("loc"):
+            return {"exit_ip": fields["ip"], "exit_country": fields["loc"],
+                    "delay_ms": int((time.time() - started) * 1000)}
+    except Exception:
+        pass
+    return None
+
+
+def cf_mine(config):
+    """Mine pool B: resolve, screen, dial-verify. Returns verified nodes."""
+    candidates = {}
+    for cc, domain in CF_POOL_DOMAINS.items():
+        for ip in cf_resolve(domain)[:60]:
+            candidates.setdefault(ip, cc)
+    screened = cf_screen(sorted(candidates))
+    nodes = []
+    ordered = sorted(screened.items(), key=lambda kv: bool(kv[1].get("proxy")))
+    def check(item):
+        ip, info = item
+        ver = cf_trace_verify(ip)
+        if not ver:
+            return None
+        return {"proxyip": ip, "expected_country": candidates.get(ip),
+                "exit_ip": ver["exit_ip"], "exit_country": ver["exit_country"],
+                "org": info.get("org") or info.get("isp") or "",
+                "asn": info.get("as") or "", "hosting": False,
+                "proxy_flag": bool(info.get("proxy")),
+                "delay_ms": ver["delay_ms"], "checked_at": int(time.time())}
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for node in pool.map(check, ordered[:80]):
+            if node:
+                nodes.append(node)
+    consumer = ("telecom", "broadband", "netvigator", "hkt", "pccw", "comcast",
+                "verizon", "spectrum", "rogers", "bell", "telus", "kddi",
+                "softbank", "broadnnet", "hinet", "chunghwa", "singtel",
+                "starhub", "virgin", "vodafone", "orange", "telefonica",
+                "cable", "fiber", "fibre", "dsl", "communications")
+    def score(node):
+        org = (node.get("org") or "").lower()
+        value = 0
+        if any(k in org for k in consumer):
+            value += 100
+        if node["exit_ip"] == node["proxyip"]:
+            value += 20
+        if node["proxy_flag"]:
+            value -= 50
+        return value
+    for node in nodes:
+        node["score"] = score(node)
+    nodes.sort(key=lambda n: (-n["score"], n["delay_ms"]))
+    by_country = {}
+    for node in nodes:
+        by_country.setdefault(node["exit_country"], node)
+    return {"updated_at": int(time.time()), "candidates": len(candidates),
+            "screened": len(screened), "verified": len(nodes),
+            "nodes": sorted(by_country.values(),
+                            key=lambda n: (-n["score"], n["delay_ms"]))}
+
+
+def cf_api(config, method, path, payload=None, raw=None, content_type=None):
+    url = "https://api.cloudflare.com/client/v4" + path
+    headers = {"Authorization": "Bearer " + config["cf_api_token"]}
+    data = raw
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode())
+
+
+def cf_deploy(config, proxyip):
+    """Deploy the pool B front door to the user's Cloudflare account via
+    the Workers API; only called when the current landing host is dead or
+    nothing is deployed yet (redeploying often risks abuse enforcement).
+    The user supplies account id + API token once at install time; after
+    that everything is automatic."""
+    account = config["cf_account_id"]
+    name = config.get("cf_pages_project") or "jiakuanyun-home"
+    worker = (Path(__file__).parent / "cf-worker.js").read_bytes()
+    metadata = {"main_module": "worker.js", "compatibility_date": "2025-04-01",
+                "compatibility_flags": ["nodejs_compat"],
+                "bindings": [{"type": "plain_text", "name": "UUID",
+                              "text": config["uuid"]},
+                             {"type": "plain_text", "name": "PROXYIP",
+                              "text": proxyip}]}
+    boundary = "----jiakuanyun" + secrets.token_hex(8)
+    body = b""
+    for field, filename, ctype, content in (
+            ("metadata", None, "application/json", json.dumps(metadata).encode()),
+            ("worker.js", "worker.js", "application/javascript+module", worker)):
+        disp = f'form-data; name="{field}"'
+        if filename:
+            disp += f'; filename="{filename}"'
+        body += (f"--{boundary}\r\nContent-Disposition: {disp}\r\n"
+                 f"Content-Type: {ctype}\r\n\r\n").encode() + content + b"\r\n"
+    body += f"--{boundary}--\r\n".encode()
+    cf_api(config, "PUT", f"/accounts/{account}/workers/scripts/{name}",
+           raw=body, content_type=f"multipart/form-data; boundary={boundary}")
+    cf_api(config, "POST", f"/accounts/{account}/workers/scripts/{name}/subdomain",
+           {"enabled": True})
+    sub = cf_api(config, "GET", f"/accounts/{account}/workers/subdomain")
+    return f"{name}.{sub['result']['subdomain']}.workers.dev"
+
+def cf_sync(config, pool_state):
+    """Keep the front door pointed at a verified landing host."""
+    nodes = pool_state.get("nodes") or []
+    if not nodes:
+        return None
+    current = config.get("cf_proxyip") or ""
+    alive = next((n for n in nodes if n["proxyip"] == current), None)
+    if config.get("cf_pages_host") and alive:
+        return alive
+    if not (config.get("cf_account_id") and config.get("cf_api_token")):
+        return alive
+    best = nodes[0]
+    host = cf_deploy(config, best["proxyip"])
+    config["cf_pages_host"] = host
+    config["cf_proxyip"] = best["proxyip"]
+    config["cf_deployed_at"] = int(time.time())
+    save_json(CONFIG_PATH, config)
+    return best
+
+
 def refresh(reason="scheduled"):
     if not refresh_lock.acquire(blocking=False):
         return {"ok": False, "error": "refresh already running"}
@@ -527,6 +728,20 @@ def refresh(reason="scheduled"):
         state = {"ok": True, "reason": reason, "updated_at": int(time.time()),
                  "started_at": started, "source_rows": len(rows),
                  "countries_order": countries, "countries": country_state}
+        # Pool B mines every round too; a failure keeps the previous pool.
+        try:
+            pool_state = cf_mine(config)
+            published = cf_sync(config, pool_state)
+            pool_state["published"] = published
+            state["cf_pool"] = pool_state
+            print("cf pool:", pool_state["candidates"], "candidates,",
+                  pool_state["verified"], "verified, published",
+                  bool(published and config.get("cf_pages_host")), flush=True)
+        except Exception as e:
+            old = load_json(STATE_PATH, {})
+            if old.get("cf_pool"):
+                state["cf_pool"] = old["cf_pool"]
+            print("cf pool mining failed:", e, flush=True)
         save_json(STATE_PATH, state)
         return state
     except Exception as e:
@@ -587,6 +802,32 @@ def vless_link(cc, config, suffix=""):
             + urllib.parse.urlencode(q) + "#" + urllib.parse.quote(node_name(cc, suffix)))
 
 
+def cf_node(config):
+    """Published pool B node, only while its landing host stays verified."""
+    state = load_json(STATE_PATH, {})
+    pool_state = state.get("cf_pool") or {}
+    published = pool_state.get("published")
+    if not published or not config.get("cf_pages_host"):
+        return None
+    if published.get("proxyip") != config.get("cf_proxyip"):
+        return None
+    return published
+
+
+def cf_node_name(node):
+    cc = node.get("exit_country") or ""
+    return f"{flag(cc)} CF借出口{COUNTRY_NAMES.get(cc, cc)}".strip()
+
+
+def cf_vless_link(config, node):
+    host = config["cf_pages_host"]
+    q = {"encryption": "none", "type": "ws", "path": "/",
+         "security": "tls", "sni": host, "host": host}
+    return (f"vless://{config['uuid']}@{host}:443?"
+            + urllib.parse.urlencode(q) + "#"
+            + urllib.parse.quote(cf_node_name(node)))
+
+
 def clash_yaml(config):
     lines = ["mixed-port: 7890", "allow-lan: false", "mode: rule", "proxies:"]
     names = []
@@ -599,6 +840,16 @@ def clash_yaml(config):
                   "    network: ws", "    ws-opts:", f"      path: /ws/{cc.lower()}{suffix}"]
         if config["public_scheme"] == "https":
             lines += ["      headers:", f"        Host: {config['public_host']}"]
+    node = cf_node(config)
+    if node:
+        name = cf_node_name(node); names.append(name)
+        host = config["cf_pages_host"]
+        lines += [f"  - name: {json.dumps(name, ensure_ascii=False)}", "    type: vless",
+                  f"    server: {host}", "    port: 443",
+                  f"    uuid: {config['uuid']}", "    udp: true",
+                  "    tls: true", f"    servername: {host}",
+                  "    network: ws", "    ws-opts:", "      path: /",
+                  "      headers:", f"        Host: {host}"]
     lines += ["proxy-groups:", "  - name: 家宽云", "    type: select", "    proxies:"]
     lines += [f"      - {json.dumps(n, ensure_ascii=False)}" for n in names]
     lines += ["rules:", "  - MATCH,家宽云", ""]
@@ -662,6 +913,22 @@ def dashboard(config, state, is_admin):
         cards.append(f"""<section class=card><div class=head><h2>{flag(cc)} {COUNTRY_NAMES.get(cc,cc)}</h2>
         <span class="badge {cls}">{status}</span></div><p>{html.escape(detail or '等待本轮端到端验证')}</p>
         <ul>{rows or '<li>本轮没有合格网关，不用别国顶替</li>'}</ul></section>""")
+    pool_state = state.get("cf_pool") or {}
+    pool_nodes = pool_state.get("nodes") or []
+    if pool_nodes:
+        published = pool_state.get("published") or {}
+        rows = "".join(
+            f"<li><code>{html.escape(n.get('exit_ip',''))}</code>"
+            f"<span>{html.escape(COUNTRY_NAMES.get(n.get('exit_country',''), n.get('exit_country','')))} · {html.escape((n.get('org') or '')[:42])}</span>"
+            f"<b>{n.get('delay_ms','-')}ms</b></li>" for n in pool_nodes)
+        live = bool(published and config.get("cf_pages_host")
+                    and published.get("proxyip") == config.get("cf_proxyip"))
+        status = "在线" if live else "已挖到，待部署前台"
+        cls = "ok" if live else "warn"
+        cards.append(f"""<section class=card><div class=head><h2>☁️ CF借出口</h2>
+        <span class="badge {cls}">{status}</span></div>
+        <p>公开落地池筛出的真家宽出口，只对套 Cloudflare 的网站生效；候选 {pool_state.get('candidates',0)} 个，实拨验证通过 {pool_state.get('verified',0)} 个。</p>
+        <ul>{rows}</ul></section>""")
     updated = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state.get("updated_at", 0))) if state.get("updated_at") else "尚未完成"
     admin = ""
     if is_admin:
@@ -749,7 +1016,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             return self.send_body(json.dumps(state, ensure_ascii=False), content_type="application/json")
         if path == "/sub/" + config["sub_token"]:
-            links = "\n".join(vless_link(cc, config, suffix) for cc, suffix in subscription_nodes(config))
+            links = [vless_link(cc, config, suffix) for cc, suffix in subscription_nodes(config)]
+            node = cf_node(config)
+            if node:
+                links.append(cf_vless_link(config, node))
+            links = "\n".join(links)
             return self.send_body(base64.b64encode(links.encode()).decode(),
                                   content_type="text/plain; charset=utf-8")
         if path == "/clash/" + config["sub_token"]:

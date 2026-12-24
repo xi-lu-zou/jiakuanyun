@@ -3,7 +3,7 @@ set -Eeuo pipefail
 cd "$(dirname "$0")"
 
 DOMAIN=""; USE_DOMAIN=""; COUNTRIES=""; PER_COUNTRY=""; REFRESH_MINUTES=""
-ADMIN_PASSWORD=""; WEB_PORT=""; BEHIND_PROXY=""; ASSUME_YES=0; PUBLIC_HOST=""
+ADMIN_PASSWORD=""; CF_ACCOUNT_ID=""; CF_API_TOKEN=""; WEB_PORT=""; BEHIND_PROXY=""; ASSUME_YES=0; PUBLIC_HOST=""
 
 usage() {
   cat <<'EOF'
@@ -23,6 +23,8 @@ usage() {
   --refresh 数字         拉新间隔分钟，默认 45
   --behind-proxy         已有 Nginx/Caddy 时使用，只监听本机端口
   --port 数字            IP 模式或反代模式的本机端口
+  --cf-account 账号ID    Cloudflare 账号 ID（池 B 前台部署用）
+  --cf-token Token       Cloudflare API Token（需 Workers 编辑权限，池 B 用）
   --yes                  不再逐项确认（仍会生成随机密码并显示）
 EOF
 }
@@ -36,6 +38,8 @@ while [ $# -gt 0 ]; do
     --refresh) REFRESH_MINUTES="$2"; shift 2;;
     --behind-proxy) BEHIND_PROXY=1; shift;;
     --port) WEB_PORT="$2"; shift 2;;
+    --cf-account) CF_ACCOUNT_ID="$2"; shift 2;;
+    --cf-token) CF_API_TOKEN="$2"; shift 2;;
     --yes|-y) ASSUME_YES=1; shift;;
     --help|-h) usage; exit 0;;
     *) echo "未知选项：$1" >&2; usage; exit 2;;
@@ -181,6 +185,16 @@ elif [ "$ASSUME_YES" != 1 ]; then
   if ask_yes_no "要修改管理员密码吗" n; then ask_admin_password; fi
 fi
 
+if [ "$ASSUME_YES" != 1 ] && [ -z "$CF_ACCOUNT_ID" ]; then
+  say "Cloudflare 借出口（池 B）"
+  echo "池 B 会全自动挖公开落地池、筛真家宽；前台要部署到你自己的 Cloudflare 账号（免费 Workers）。"
+  echo "需要账号 ID 和一个带 Workers 编辑权限的 API Token；直接回车跳过则只挖不建节点，以后重跑脚本可补。"
+  CF_ACCOUNT_ID="$(ask 'Cloudflare 账号 ID' '')"
+  if [ -n "$CF_ACCOUNT_ID" ]; then
+    read -r -s -p "Cloudflare API Token：" CF_API_TOKEN || true; echo
+  fi
+fi
+
 say "安装摘要"
 echo "访问地址：$PUBLIC_SCHEME://$PUBLIC_HOST$([ "$PUBLIC_PORT" = 443 ] || [ "$PUBLIC_PORT" = 80 ] && echo '' || echo ":$PUBLIC_PORT")"
 echo "国家：$COUNTRIES；每国 $PER_COUNTRY 条；每 $REFRESH_MINUTES 分钟拉新"
@@ -191,7 +205,7 @@ mkdir -p data
 if [ "$USE_DOMAIN" = 1 ] && [ "$BEHIND_PROXY" != 1 ]; then CADDY_SITE="$DOMAIN"; else CADDY_SITE=":8080"; fi
 PUBLIC_HOST="$PUBLIC_HOST" PUBLIC_SCHEME="$PUBLIC_SCHEME" PUBLIC_PORT="$PUBLIC_PORT" \
 COUNTRIES="$COUNTRIES" PER_COUNTRY="$PER_COUNTRY" REFRESH_MINUTES="$REFRESH_MINUTES" CADDY_SITE="$CADDY_SITE" \
-ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 <<'PY'
+ADMIN_PASSWORD="$ADMIN_PASSWORD" CF_ACCOUNT_ID="$CF_ACCOUNT_ID" CF_API_TOKEN="$CF_API_TOKEN" python3 <<'PY'
 import hashlib,json,os,secrets,uuid
 path='data/config.json'
 try: cfg=json.load(open(path))
@@ -204,6 +218,8 @@ cfg.update({
 cfg.setdefault('uuid',str(uuid.uuid4()))
 cfg.setdefault('sub_token',secrets.token_urlsafe(24))
 cfg.setdefault('controller_secret',secrets.token_urlsafe(32))
+if os.environ.get('CF_ACCOUNT_ID'): cfg['cf_account_id']=os.environ['CF_ACCOUNT_ID']
+if os.environ.get('CF_API_TOKEN'): cfg['cf_api_token']=os.environ['CF_API_TOKEN']
 password=os.environ.get('ADMIN_PASSWORD') or ''
 if password:
     salt=secrets.token_bytes(16); iterations=240000
