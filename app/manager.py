@@ -556,13 +556,20 @@ def cf_mine(config):
     for node in nodes:
         node["score"] = score(node)
     nodes.sort(key=lambda n: (-n["score"], n["delay_ms"]))
+    # Keep the best few exits per country (not just one): the dashboard
+    # groups pool B by country, and a wider list also makes the
+    # "current landing still alive" check in cf_sync less flaky.
+    # Only the single published landing enters the subscription.
     by_country = {}
     for node in nodes:
-        by_country.setdefault(node["exit_country"], node)
+        bucket = by_country.setdefault(node["exit_country"], [])
+        if len(bucket) < 3:
+            bucket.append(node)
+    kept = [node for bucket in by_country.values() for node in bucket]
+    kept.sort(key=lambda n: (-n["score"], n["delay_ms"]))
     return {"updated_at": int(time.time()), "candidates": len(candidates),
             "screened": len(screened), "verified": len(nodes),
-            "nodes": sorted(by_country.values(),
-                            key=lambda n: (-n["score"], n["delay_ms"]))}
+            "nodes": kept}
 
 
 class CfApiError(RuntimeError):
@@ -1046,10 +1053,6 @@ def dashboard(config, state, is_admin):
     pool_nodes = (pool_state.get("nodes") or []) if pool_b_enabled(config) else []
     if pool_nodes:
         published = pool_state.get("published") or {}
-        rows = "".join(
-            f"<li><code>{html.escape(n.get('exit_ip',''))}</code>"
-            f"<span>{html.escape(COUNTRY_NAMES.get(n.get('exit_country',''), n.get('exit_country','')))} · {html.escape((n.get('org') or '')[:42])}</span>"
-            f"<b>{n.get('delay_ms','-')}ms</b></li>" for n in pool_nodes)
         live = bool(published and config.get("cf_pages_host")
                     and published.get("proxyip") == config.get("cf_proxyip"))
         deploy_status = pool_state.get("deploy_status") or ""
@@ -1060,9 +1063,42 @@ def dashboard(config, state, is_admin):
             "no_credentials": "已挖到，未填 CF 账号",
         }.get(deploy_status, "已挖到，待部署前台")
         cls = "ok" if live else "warn"
+        # Group exits by country, like pool A: one card per country.
+        # The published country comes first; the rest keep mining order
+        # (score, then delay). One Pages front door binds one landing,
+        # so only the published exit is in the subscription.
+        groups = {}
+        for n in pool_nodes:
+            groups.setdefault(n.get("exit_country") or "", []).append(n)
+        published_cc = published.get("exit_country") if live else None
+        ordered_cc = sorted(groups, key=lambda cc: cc != published_cc)
+        published_note = ""
+        if live:
+            published_note = (f"当前发布：{flag(published_cc)} "
+                              f"{COUNTRY_NAMES.get(published_cc, published_cc)}"
+                              f"（{html.escape(str(published.get('proxyip', '')))}），"
+                              "已进入订阅；其余国家为已验证出口。")
         cards.append(f"""<section class=card><div class=head><h2>☁️ CF借出口</h2>
         <span class="badge {cls}">{status}</span></div>
-        <p>公开落地池筛出的真家宽出口，只对套 Cloudflare 的网站生效；候选 {pool_state.get('candidates',0)} 个，实拨验证通过 {pool_state.get('verified',0)} 个。</p>
+        <p>公开落地池筛出的真家宽出口，只对套 Cloudflare 的网站生效；候选 {pool_state.get('candidates',0)} 个，实拨验证通过 {pool_state.get('verified',0)} 个，按国家分组如下。{published_note}</p>
+        </section>""")
+        for cc in ordered_cc:
+            exits = groups[cc]
+            is_published = live and cc == published_cc
+            badge = "发布中" if is_published else f"{len(exits)} 个出口"
+            badge_cls = "ok" if is_published else "warn"
+            detail = ("当前订阅发布中，只对套 Cloudflare 的网站生效"
+                      if is_published else "实拨验证通过，暂未发布")
+            rows = ""
+            for n in exits:
+                mark = (" · <span class=ok>发布中</span>"
+                        if is_published
+                        and n.get("proxyip") == published.get("proxyip") else "")
+                rows += (f"<li><code>{html.escape(n.get('exit_ip',''))}</code>"
+                         f"<span>{html.escape((n.get('org') or '')[:42])}{mark}</span>"
+                         f"<b>{n.get('delay_ms','-')}ms</b></li>")
+            cards.append(f"""<section class=card><div class=head><h2>{flag(cc)} {COUNTRY_NAMES.get(cc, cc)} · CF借出口</h2>
+        <span class="badge {badge_cls}">{badge}</span></div><p>{detail}</p>
         <ul>{rows}</ul></section>""")
     updated = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state.get("updated_at", 0))) if state.get("updated_at") else "尚未完成"
     admin = ""
