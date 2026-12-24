@@ -3,7 +3,7 @@ set -Eeuo pipefail
 cd "$(dirname "$0")"
 
 DOMAIN=""; USE_DOMAIN=""; COUNTRIES=""; PER_COUNTRY=""; REFRESH_MINUTES=""
-ADMIN_PASSWORD=""; CF_ACCOUNT_ID=""; CF_API_TOKEN=""; WEB_PORT=""; BEHIND_PROXY=""; ASSUME_YES=0; PUBLIC_HOST=""
+ADMIN_PASSWORD=""; CF_ACCOUNT_ID=""; CF_API_TOKEN=""; WEB_PORT=""; BEHIND_PROXY=""; ASSUME_YES=0; PUBLIC_HOST=""; POOL_MODE=""
 
 usage() {
   cat <<'EOF'
@@ -23,8 +23,9 @@ usage() {
   --refresh 数字         拉新间隔分钟，默认 45
   --behind-proxy         已有 Nginx/Caddy 时使用，只监听本机端口
   --port 数字            IP 模式或反代模式的本机端口
-  --cf-account 账号ID    Cloudflare 账号 ID（池 B 前台部署用）
-  --cf-token Token       Cloudflare API Token（需 Workers 编辑权限，池 B 用）
+  --pool a|ab            模式：a 只用池 A（志愿者家宽，默认）；ab 池 A+池 B（CF 借出口，有封号风险，见下）
+  --cf-account 账号ID    Cloudflare 账号 ID（池 B 前台部署用；给了视为 --pool ab）
+  --cf-token Token       Cloudflare API Token（需 Workers 编辑权限，池 B 用；给了视为 --pool ab）
   --yes                  不再逐项确认（仍会生成随机密码并显示）
 EOF
 }
@@ -38,6 +39,7 @@ while [ $# -gt 0 ]; do
     --refresh) REFRESH_MINUTES="$2"; shift 2;;
     --behind-proxy) BEHIND_PROXY=1; shift;;
     --port) WEB_PORT="$2"; shift 2;;
+    --pool) POOL_MODE="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"; shift 2;;
     --cf-account) CF_ACCOUNT_ID="$2"; shift 2;;
     --cf-token) CF_API_TOKEN="$2"; shift 2;;
     --yes|-y) ASSUME_YES=1; shift;;
@@ -45,6 +47,10 @@ while [ $# -gt 0 ]; do
     *) echo "未知选项：$1" >&2; usage; exit 2;;
   esac
 done
+
+case "$POOL_MODE" in ''|a|ab) ;; *) echo "--pool 只能是 a 或 ab" >&2; usage; exit 2;; esac
+# 兼容旧用法：给了 CF 参数就等于选了池 A+池 B
+if [ -n "$CF_ACCOUNT_ID" ] || [ -n "$CF_API_TOKEN" ]; then POOL_MODE="ab"; fi
 
 say() { printf '\n\033[1;32m%s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m%s\033[0m\n' "$*"; }
@@ -185,13 +191,54 @@ elif [ "$ASSUME_YES" != 1 ]; then
   if ask_yes_no "要修改管理员密码吗" n; then ask_admin_password; fi
 fi
 
-if [ "$ASSUME_YES" != 1 ] && [ -z "$CF_ACCOUNT_ID" ]; then
-  say "Cloudflare 借出口（池 B）"
-  echo "池 B 会全自动挖公开落地池、筛真家宽；前台要部署到你自己的 Cloudflare 账号（免费 Workers）。"
-  echo "需要账号 ID 和一个带 Workers 编辑权限的 API Token；直接回车跳过则只挖不建节点，以后重跑脚本可补。"
-  CF_ACCOUNT_ID="$(ask 'Cloudflare 账号 ID' '')"
-  if [ -n "$CF_ACCOUNT_ID" ]; then
-    read -r -s -p "Cloudflare API Token：" CF_API_TOKEN || true; echo
+# ---- 选择模式：只用池 A，还是池 A+池 B ----
+if [ -z "$POOL_MODE" ]; then
+  if [ "$ASSUME_YES" = 1 ]; then
+    POOL_MODE="a"
+  else
+    # 重跑安装时，默认沿用上次的选择
+    EXISTING_POOL="$(python3 -c 'import json;print(json.load(open("data/config.json")).get("pool_mode",""))' 2>/dev/null || true)"
+    DEFAULT_CHOICE=1; [ "$EXISTING_POOL" = "ab" ] && DEFAULT_CHOICE=2
+    say "选择模式"
+    echo "  1) 只用池 A：志愿者家庭宽带出口。零风险，不需要任何第三方账号。（推荐）"
+    echo "  2) 池 A + 池 B：多一条 Cloudflare 借出口节点，出口更丰富，但有风险（下一步会说明）。"
+    while true; do
+      POOL_CHOICE="$(ask '请选择模式，输入 1 或 2' "$DEFAULT_CHOICE")"
+      case "$POOL_CHOICE" in
+        1) POOL_MODE="a"; break;;
+        2) POOL_MODE="ab"; break;;
+        *) warn "请输入 1 或 2";;
+      esac
+    done
+  fi
+fi
+
+if [ "$POOL_MODE" = "ab" ] && { [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_API_TOKEN" ]; }; then
+  if [ "$ASSUME_YES" = 1 ]; then
+    warn "已选池 A+池 B，但没给 --cf-account/--cf-token：池 B 只挖矿不部署节点，补上参数重跑脚本即可启用。"
+  else
+    say "Cloudflare 借出口（池 B）——先看风险"
+    warn "池 B 的前台会部署到你自己的 Cloudflare 账号上（免费 Workers）。"
+    warn "Cloudflare 条款不允许把 Workers 当代理用：有被自动系统判为网络滥用、Worker 被删、甚至账号受限的可能。"
+    warn "强烈建议用一个单独注册的小号，不要用绑了重要域名的主账号。"
+    warn "真被封了也不用慌：换个小号，重新运行 ./install.sh 填新账号即可，池 A 不受影响。"
+    echo
+    echo "需要：Cloudflare 账号 ID（控制台右侧栏可看）和一个带 Workers 编辑权限的 API Token"
+    echo "（控制台 My Profile -> API Tokens -> Create Token，权限选 Workers Scripts: Edit）。"
+    echo "直接回车跳过 = 只用池 A，以后重跑脚本可再补。"
+    # 重跑安装且旧配置里已有 CF 账号时，不用重复填
+    if [ -z "$CF_ACCOUNT_ID" ] && python3 -c 'import json,sys;c=json.load(open("data/config.json"));sys.exit(0 if c.get("cf_account_id") and c.get("cf_api_token") else 1)' 2>/dev/null; then
+      echo "检测到已有 CF 账号配置，沿用旧账号。"
+      CF_ACCOUNT_ID="(沿用已有配置)"; CF_API_TOKEN="(沿用已有配置)"
+    fi
+    [ -n "$CF_ACCOUNT_ID" ] || CF_ACCOUNT_ID="$(ask 'Cloudflare 账号 ID' '')"
+    if [ -n "$CF_ACCOUNT_ID" ] && [ -z "$CF_API_TOKEN" ]; then
+      read -r -s -p "Cloudflare API Token：" CF_API_TOKEN || true; echo
+    fi
+    if [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_API_TOKEN" ]; then
+      warn "没填全 CF 账号，改为只用池 A。"
+      POOL_MODE="a"; CF_ACCOUNT_ID=""; CF_API_TOKEN=""
+    fi
   fi
 fi
 
@@ -199,13 +246,14 @@ say "安装摘要"
 echo "访问地址：$PUBLIC_SCHEME://$PUBLIC_HOST$([ "$PUBLIC_PORT" = 443 ] || [ "$PUBLIC_PORT" = 80 ] && echo '' || echo ":$PUBLIC_PORT")"
 echo "国家：$COUNTRIES；每国 $PER_COUNTRY 条；每 $REFRESH_MINUTES 分钟拉新"
 echo "模式：$([ "$BEHIND_PROXY" = 1 ] && echo "本机反代 127.0.0.1:$WEB_PORT" || echo '直接对外')"
+if [ "$POOL_MODE" = "ab" ]; then echo "池子：池 A + 池 B（CF 借出口，账号 ${CF_ACCOUNT_ID:-未填}）"; else echo "池子：只用池 A（志愿者家宽）"; fi
 if [ "$ASSUME_YES" != 1 ]; then ask_yes_no "确认开始安装吗" y || exit 0; fi
 
 mkdir -p data
 if [ "$USE_DOMAIN" = 1 ] && [ "$BEHIND_PROXY" != 1 ]; then CADDY_SITE="$DOMAIN"; else CADDY_SITE=":8080"; fi
 PUBLIC_HOST="$PUBLIC_HOST" PUBLIC_SCHEME="$PUBLIC_SCHEME" PUBLIC_PORT="$PUBLIC_PORT" \
 COUNTRIES="$COUNTRIES" PER_COUNTRY="$PER_COUNTRY" REFRESH_MINUTES="$REFRESH_MINUTES" CADDY_SITE="$CADDY_SITE" \
-ADMIN_PASSWORD="$ADMIN_PASSWORD" CF_ACCOUNT_ID="$CF_ACCOUNT_ID" CF_API_TOKEN="$CF_API_TOKEN" python3 <<'PY'
+ADMIN_PASSWORD="$ADMIN_PASSWORD" CF_ACCOUNT_ID="$CF_ACCOUNT_ID" CF_API_TOKEN="$CF_API_TOKEN" POOL_MODE="$POOL_MODE" python3 <<'PY'
 import hashlib,json,os,secrets,uuid
 path='data/config.json'
 try: cfg=json.load(open(path))
@@ -218,8 +266,9 @@ cfg.update({
 cfg.setdefault('uuid',str(uuid.uuid4()))
 cfg.setdefault('sub_token',secrets.token_urlsafe(24))
 cfg.setdefault('controller_secret',secrets.token_urlsafe(32))
-if os.environ.get('CF_ACCOUNT_ID'): cfg['cf_account_id']=os.environ['CF_ACCOUNT_ID']
-if os.environ.get('CF_API_TOKEN'): cfg['cf_api_token']=os.environ['CF_API_TOKEN']
+cfg['pool_mode']=os.environ.get('POOL_MODE') if os.environ.get('POOL_MODE') in ('a','ab') else 'a'
+if os.environ.get('CF_ACCOUNT_ID') and not os.environ['CF_ACCOUNT_ID'].startswith('('): cfg['cf_account_id']=os.environ['CF_ACCOUNT_ID']
+if os.environ.get('CF_API_TOKEN') and not os.environ['CF_API_TOKEN'].startswith('('): cfg['cf_api_token']=os.environ['CF_API_TOKEN']
 password=os.environ.get('ADMIN_PASSWORD') or ''
 if password:
     salt=secrets.token_bytes(16); iterations=240000

@@ -100,15 +100,23 @@ def cfg():
     c.setdefault("sub_token", "change-me")
     c.setdefault("controller_secret", "change-me")
     c.setdefault("admin_password_hash", "")
-    # Pool B (Cloudflare borrowed exit). Credentials stay in config.json
-    # only; without them the miner still runs but deploys nothing.
+    # Pool B (Cloudflare borrowed exit) is opt-in: pool_mode "ab" enables
+    # it, "a" (default) runs pool A only. Old configs without pool_mode
+    # keep their previous behaviour: CF credentials present = enabled.
+    # Credentials stay in config.json only.
     c.setdefault("cf_account_id", "")
     c.setdefault("cf_api_token", "")
     c.setdefault("cf_pages_project", "")
     c.setdefault("cf_pages_host", "")
     c.setdefault("cf_proxyip", "")
     c.setdefault("cf_deployed_at", 0)
+    if c.get("pool_mode") not in ("a", "ab"):
+        c["pool_mode"] = "ab" if (c["cf_account_id"] and c["cf_api_token"]) else "a"
     return c
+
+
+def pool_b_enabled(config):
+    return config.get("pool_mode") == "ab"
 
 
 def http_get(url, timeout=30, headers=None):
@@ -498,6 +506,9 @@ def cf_trace_verify(ip):
 
 def cf_mine(config):
     """Mine pool B: resolve, screen, dial-verify. Returns verified nodes."""
+    if not pool_b_enabled(config):
+        return {"updated_at": int(time.time()), "candidates": 0,
+                "screened": 0, "verified": 0, "nodes": []}
     candidates = {}
     for cc, domain in CF_POOL_DOMAINS.items():
         for ip in cf_resolve(domain)[:60]:
@@ -596,6 +607,8 @@ def cf_deploy(config, proxyip):
 
 def cf_sync(config, pool_state):
     """Keep the front door pointed at a verified landing host."""
+    if not pool_b_enabled(config):
+        return None
     nodes = pool_state.get("nodes") or []
     if not nodes:
         return None
@@ -612,6 +625,10 @@ def cf_sync(config, pool_state):
     config["cf_deployed_at"] = int(time.time())
     save_json(CONFIG_PATH, config)
     return best
+
+
+class _PoolBDisabled(Exception):
+    pass
 
 
 def refresh(reason="scheduled"):
@@ -728,8 +745,11 @@ def refresh(reason="scheduled"):
         state = {"ok": True, "reason": reason, "updated_at": int(time.time()),
                  "started_at": started, "source_rows": len(rows),
                  "countries_order": countries, "countries": country_state}
-        # Pool B mines every round too; a failure keeps the previous pool.
+        # Pool B mines every round too (pool_mode=ab only); a failure
+        # keeps the previous pool.
         try:
+            if not pool_b_enabled(config):
+                raise _PoolBDisabled
             pool_state = cf_mine(config)
             published = cf_sync(config, pool_state)
             pool_state["published"] = published
@@ -737,6 +757,8 @@ def refresh(reason="scheduled"):
             print("cf pool:", pool_state["candidates"], "candidates,",
                   pool_state["verified"], "verified, published",
                   bool(published and config.get("cf_pages_host")), flush=True)
+        except _PoolBDisabled:
+            pass  # pool A only: no cf_pool in state, no CF node anywhere
         except Exception as e:
             old = load_json(STATE_PATH, {})
             if old.get("cf_pool"):
@@ -804,6 +826,8 @@ def vless_link(cc, config, suffix=""):
 
 def cf_node(config):
     """Published pool B node, only while its landing host stays verified."""
+    if not pool_b_enabled(config):
+        return None
     state = load_json(STATE_PATH, {})
     pool_state = state.get("cf_pool") or {}
     published = pool_state.get("published")
@@ -914,7 +938,7 @@ def dashboard(config, state, is_admin):
         <span class="badge {cls}">{status}</span></div><p>{html.escape(detail or '等待本轮端到端验证')}</p>
         <ul>{rows or '<li>本轮没有合格网关，不用别国顶替</li>'}</ul></section>""")
     pool_state = state.get("cf_pool") or {}
-    pool_nodes = pool_state.get("nodes") or []
+    pool_nodes = (pool_state.get("nodes") or []) if pool_b_enabled(config) else []
     if pool_nodes:
         published = pool_state.get("published") or {}
         rows = "".join(
