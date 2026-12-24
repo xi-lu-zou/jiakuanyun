@@ -2,7 +2,8 @@ FROM metacubex/mihomo:latest AS mihomo
 FROM python:3.12-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates tzdata \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir segno==1.6.6
 COPY --from=mihomo /mihomo /usr/local/bin/mihomo
 WORKDIR /app
 COPY manager.py /app/manager.py

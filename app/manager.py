@@ -2,7 +2,7 @@
 """Jiakuanyun manager: discover volunteer residential exits, generate Mihomo
 configuration, serve the dashboard and fixed subscriptions.
 
-Only Python's standard library is used.  Secrets live in /data/config.json,
+Only Python's standard library plus segno (QR codes) is used.  Secrets live in /data/config.json,
 which is created by install.sh and is never part of the public repository.
 """
 import base64
@@ -619,6 +619,29 @@ def session_value(config):
     return hmac.new(config["controller_secret"].encode(), msg, hashlib.sha256).hexdigest()
 
 
+def qr_svg(url):
+    try:
+        import segno
+        out = io.BytesIO()
+        segno.make(url, error="m").save(out, kind="svg", scale=6, border=2,
+                                         dark="#000000", light="#ffffff")
+        return out.getvalue().decode()
+    except Exception:
+        return ""
+
+
+def sub_block(label, url, key):
+    svg = qr_svg(url)
+    download = ""
+    if svg:
+        download = (f'<a class=dl download="jiakuanyun-{key}-qr.svg" '
+                    f'href="data:image/svg+xml;base64,{base64.b64encode(svg.encode()).decode()}">下载二维码</a>')
+    return f"""<p>{label}</p><code class=copy id=sub-{key}>{html.escape(url)}</code>
+    <div class=actions><button type=button onclick="copySub('sub-{key}',this)">一键复制</button>
+    <button type=button onclick="toggleQr('qr-{key}',this)">二维码</button>{download}</div>
+    <div class=qr id=qr-{key} hidden>{svg}</div>"""
+
+
 def dashboard(config, state, is_admin):
     cards = []
     for cc in effective_countries(config, state):
@@ -644,8 +667,8 @@ def dashboard(config, state, is_admin):
     if is_admin:
         base = public_base(config)
         admin = f"""<section class=panel><h2>管理员</h2>
-        <p>小火箭订阅</p><code class=copy>{base}/sub/{config['sub_token']}</code>
-        <p>Clash Meta 订阅</p><code class=copy>{base}/clash/{config['sub_token']}</code>
+        {sub_block('小火箭订阅', base + '/sub/' + config['sub_token'], 'shadowrocket')}
+        {sub_block('Clash Meta 订阅', base + '/clash/' + config['sub_token'], 'clash')}
         <form method=post action=/admin/refresh><button>立即拉新换血</button></form></section>"""
     else:
         admin = """<section class=panel><h2>管理员登录</h2><form method=post action=/admin/login>
@@ -668,6 +691,9 @@ li span{{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:n
 .panel{{margin-top:16px}}input,button{{font:inherit;border-radius:10px;padding:11px 14px}}input{{background:var(--field);color:var(--text);border:1px solid var(--line);min-width:240px}}
 button{{background:var(--green);border:0;font-weight:700;cursor:pointer;margin-left:8px}}.copy{{display:block;background:var(--field);border:1px solid var(--line);padding:12px;border-radius:10px}}
 #theme-toggle{{position:fixed;top:16px;right:16px;margin:0;background:var(--card);color:var(--text);border:1px solid var(--line);font-weight:400;z-index:10}}
+.actions{{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0 4px}}.actions button{{margin:0}}
+.actions .dl{{color:var(--green);text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:11px 14px;background:var(--card)}}
+.qr{{margin:12px 0}}.qr svg{{width:220px;height:220px;max-width:70vw;background:#fff;border-radius:12px;padding:8px}}
 .error{{color:var(--bad)}}footer{{color:var(--muted);font-size:13px;margin-top:24px;line-height:1.7}}
 @media(max-width:640px){{h1{{font-size:34px}}li{{grid-template-columns:1fr auto}}li span{{display:none}}button{{margin:8px 0 0}}#theme-toggle{{margin:0}}}}
 </style></head><body><button id=theme-toggle type=button>白天</button><main><h1>家宽<span>云</span></h1>
@@ -680,6 +706,13 @@ function paint(){{t.textContent=document.documentElement.dataset.theme==='light'
 t.onclick=function(){{var next=document.documentElement.dataset.theme==='light'?'dark':'light';
 document.documentElement.dataset.theme=next;try{{localStorage.setItem('jiakuanyun-theme',next)}}catch(e){{}}paint()}};
 paint();
+function copySub(id,btn){{var text=document.getElementById(id).textContent.trim();
+function done(){{btn.textContent='已复制';setTimeout(function(){{btn.textContent='一键复制'}},1600)}}
+if(navigator.clipboard&&navigator.clipboard.writeText){{navigator.clipboard.writeText(text).then(done,function(){{fallback()}})}}else{{fallback()}}
+function fallback(){{var ta=document.createElement('textarea');ta.value=text;document.body.appendChild(ta);
+ta.select();try{{document.execCommand('copy');done()}}catch(e){{btn.textContent='复制失败，长按链接复制'}}ta.remove()}}}}
+function toggleQr(id,btn){{var el=document.getElementById(id);el.hidden=!el.hidden;
+btn.textContent=el.hidden?'二维码':'收起二维码'}}
 </script></body></html>"""
 
 
