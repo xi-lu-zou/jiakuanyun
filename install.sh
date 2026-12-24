@@ -627,14 +627,29 @@ cf_risk_text() {
   echo "需要：Cloudflare 账号 ID（控制台右侧栏可看）和一个带 Pages 编辑权限的 API Token"
   echo "（控制台 My Profile -> API Tokens -> Create Token，权限选 Account -> Cloudflare Pages: Edit）。"
 }
+# Token 格式：新版 cfut_/cfat_ 开头共约 53 字符，旧版 40 字符字母数字。
+# 粘贴时多带 Bearer/引号/示例命令会让长度翻倍，Cloudflare 直接 403，
+# 所以在写入 config 前就拦下，让用户重粘，而不是部署失败才发现。
+valid_cf_token() {
+  local t="$1"
+  case "$t" in
+    cfut_*|cfat_*) [ "${#t}" -ge 45 ] && [ "${#t}" -le 60 ] ;;
+    *) [[ "$t" =~ ^[A-Za-z0-9_-]{40}$ ]] ;;
+  esac
+}
+cf_token_hint() {
+  warn "这个 Token 格式不对（长度 ${#1}）。只复制 cfut_ 开头那一串本身，不要带 Bearer、引号或示例命令。"
+}
 cf_prompt_credentials() { # 填 CF_ACCOUNT_ID/CF_API_TOKEN；回车跳过返回 1
   CF_ACCOUNT_ID="$(ask 'Cloudflare 账号 ID（直接回车跳过 = 只用池 A）' '')"
   [ -n "$CF_ACCOUNT_ID" ] || return 1
   while true; do
     read_secret "Cloudflare API Token："
-    CF_API_TOKEN="$REPLY_LINE"
-    [ -n "$CF_API_TOKEN" ] && return 0
-    warn "Token 不能为空。实在没有就按 Ctrl+C 取消，或先去 Cloudflare 控制台创建。"
+    CF_API_TOKEN="$(trim "$REPLY_LINE")"
+    if [ -z "$CF_API_TOKEN" ]; then
+      warn "Token 不能为空。实在没有就按 Ctrl+C 取消，或先去 Cloudflare 控制台创建。"
+    elif valid_cf_token "$CF_API_TOKEN"; then return 0
+    else cf_token_hint "$CF_API_TOKEN"; fi
   done
 }
 if [ "$POOL_MODE" = "ab" ]; then
@@ -650,12 +665,19 @@ if [ "$POOL_MODE" = "ab" ]; then
         [ "$HAS_OLD_CF" = 1 ] && [ "$CF_ACCOUNT_ID" = "$OLD_CF_ACCOUNT" ] && CF_KEEP=1 \
           || die "给了 --cf-account 但缺 --cf-token，请两个一起给。"
       else
-        read_secret "Cloudflare API Token："; CF_API_TOKEN="$REPLY_LINE"
+        while true; do
+          read_secret "Cloudflare API Token："; CF_API_TOKEN="$(trim "$REPLY_LINE")"
+          [ -n "$CF_API_TOKEN" ] || { warn "Token 不能为空。"; continue; }
+          valid_cf_token "$CF_API_TOKEN" && break
+          cf_token_hint "$CF_API_TOKEN"
+        done
       fi
     fi
     [ -n "$CF_ACCOUNT_ID" ] || die "Cloudflare 账号 ID 不能为空。"
     if [ "$CF_KEEP" != 1 ]; then
       [ -n "$CF_API_TOKEN" ] || die "Cloudflare API Token 不能为空。"
+      CF_API_TOKEN="$(trim "$CF_API_TOKEN")"
+      valid_cf_token "$CF_API_TOKEN" || die "Cloudflare API Token 格式不对（长度 ${#CF_API_TOKEN}）。只复制 cfut_ 开头那一串本身，不要带 Bearer、引号或示例命令。"
       # 换了账号或新给了 token：清掉旧部署状态，避免指向旧账号的项目
       if [ "$HAS_OLD_CF" = 1 ]; then CF_CHANGED=1; fi
     fi

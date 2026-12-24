@@ -548,7 +548,18 @@ def caddy_text(config, countries):
         reverse_proxy core:{24000 + idx * 8 + (k - 2)}
     }}""")
     site = config.get("caddy_site") or ":8080"
-    body = "\n".join(routes) + """
+    # Behind an SNI-passthrough front door (nginx stream ssl_preread)
+    # Caddy terminates TLS itself on 18443 and ACME cannot reach it,
+    # so the user drops a manually issued cert into data/certs/. When
+    # present, reference it here; sync_caddy rewrites this file every
+    # refresh, so a hand-edited tls line would be lost. Paths are as
+    # seen inside the web container (./data mounted at /srv-data).
+    tls_line = ""
+    if not site.startswith(":"):
+        certs = DATA / "certs"
+        if (certs / "home.crt").exists() and (certs / "home.key").exists():
+            tls_line = "    tls /srv-data/certs/home.crt /srv-data/certs/home.key\n"
+    body = tls_line + "\n".join(routes) + """
     handle {
         reverse_proxy app:8080
     }

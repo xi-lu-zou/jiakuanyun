@@ -52,6 +52,8 @@ bash install.sh --domain home.example.com --behind-proxy --port 18082
 
 然后把现有反向代理的该域名转发到 `http://127.0.0.1:18082`，并保留 WebSocket Upgrade。
 
+如果现有 443 是 nginx stream 的 SNI 透传（`ssl_preread`，不终止 TLS），把该域名的 SNI 转发到 `127.0.0.1:18443`，由家宽云的 Caddy 自己终止 TLS。这种情况下 ACME 验证进不来，需要手动签证书（例如 acme.sh 的 DNS 验证）放到 `data/certs/home.crt` 和 `data/certs/home.key`，并把 `data/config.json` 里的 `caddy_site` 改成你的域名；脚本每轮刷新生成 Caddyfile 时会自动带上这张证书。证书到期前记得手动续签并替换这两个文件。
+
 非互动安装：
 
 ```bash
