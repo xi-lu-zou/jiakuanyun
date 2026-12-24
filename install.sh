@@ -25,7 +25,7 @@ usage() {
   --port 数字            IP 模式或反代模式的本机端口
   --pool a|ab            模式：a 只用池 A（志愿者家宽，默认）；ab 池 A+池 B（CF 借出口，有封号风险，见下）
   --cf-account 账号ID    Cloudflare 账号 ID（池 B 前台部署用；给了视为 --pool ab）
-  --cf-token Token       Cloudflare API Token（需 Workers 编辑权限，池 B 用；给了视为 --pool ab）
+  --cf-token Token       Cloudflare API Token（需 Pages 编辑权限，池 B 用；给了视为 --pool ab）
   --yes                  不再逐项确认（仍会生成随机密码并显示）
 EOF
 }
@@ -218,13 +218,15 @@ if [ "$POOL_MODE" = "ab" ] && { [ -z "$CF_ACCOUNT_ID" ] || [ -z "$CF_API_TOKEN" 
     warn "已选池 A+池 B，但没给 --cf-account/--cf-token：池 B 只挖矿不部署节点，补上参数重跑脚本即可启用。"
   else
     say "Cloudflare 借出口（池 B）——先看风险"
-    warn "池 B 的前台会部署到你自己的 Cloudflare 账号上（免费 Workers）。"
-    warn "Cloudflare 条款不允许把 Workers 当代理用：有被自动系统判为网络滥用、Worker 被删、甚至账号受限的可能。"
+    warn "池 B 的前台会部署到你自己的 Cloudflare 账号上（免费 Pages 项目）。"
+    warn "Cloudflare 条款不允许把 Pages/Workers 当代理用：有被自动系统判为网络滥用、项目被删、甚至账号受限的可能。"
     warn "强烈建议用一个单独注册的小号，不要用绑了重要域名的主账号。"
     warn "真被封了也不用慌：换个小号，重新运行 ./install.sh 填新账号即可，池 A 不受影响。"
+    echo "低风险策略（脚本自动执行）：前台只部署一次、尽量少改；落地还活着绝不换；"
+    echo "重部署最多每 24 小时一次；部署被拒后冷却 7 天不再尝试。宁可节点暂时下线，也不连环触发风控。"
     echo
-    echo "需要：Cloudflare 账号 ID（控制台右侧栏可看）和一个带 Workers 编辑权限的 API Token"
-    echo "（控制台 My Profile -> API Tokens -> Create Token，权限选 Workers Scripts: Edit）。"
+    echo "需要：Cloudflare 账号 ID（控制台右侧栏可看）和一个带 Pages 编辑权限的 API Token"
+    echo "（控制台 My Profile -> API Tokens -> Create Token，权限选 Account -> Cloudflare Pages: Edit）。"
     echo "直接回车跳过 = 只用池 A，以后重跑脚本可再补。"
     # 重跑安装且旧配置里已有 CF 账号时，不用重复填
     if [ -z "$CF_ACCOUNT_ID" ] && python3 -c 'import json,sys;c=json.load(open("data/config.json"));sys.exit(0 if c.get("cf_account_id") and c.get("cf_api_token") else 1)' 2>/dev/null; then

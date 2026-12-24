@@ -110,6 +110,13 @@ def cfg():
     c.setdefault("cf_pages_host", "")
     c.setdefault("cf_proxyip", "")
     c.setdefault("cf_deployed_at", 0)
+    c.setdefault("cf_blocked_at", 0)
+    # Low-risk deploy discipline (deploy once, change rarely): editing
+    # variables and redeploying is the action Cloudflare's abuse system
+    # has been observed to block, so redeploys are throttled and any
+    # refusal stops further attempts for a cooldown period.
+    c.setdefault("cf_redeploy_min_hours", 24)
+    c.setdefault("cf_block_cooldown_days", 7)
     if c.get("pool_mode") not in ("a", "ab"):
         c["pool_mode"] = "ab" if (c["cf_account_id"] and c["cf_api_token"]) else "a"
     return c
@@ -558,6 +565,10 @@ def cf_mine(config):
                             key=lambda n: (-n["score"], n["delay_ms"]))}
 
 
+class CfApiError(RuntimeError):
+    pass
+
+
 def cf_api(config, method, path, payload=None, raw=None, content_type=None):
     url = "https://api.cloudflare.com/client/v4" + path
     headers = {"Authorization": "Bearer " + config["cf_api_token"]}
@@ -568,62 +579,156 @@ def cf_api(config, method, path, payload=None, raw=None, content_type=None):
     if content_type:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode())
+        except Exception:
+            body = {}
+        raise CfApiError(f"HTTP {e.code}: {body.get('errors') or 'request failed'}")
+    if body.get("success") is False:
+        raise CfApiError(f"api refused: {body.get('errors')}")
+    return body
+
+
+def _cf_pages_env(config, proxyip):
+    return {"UUID": {"type": "plain_text", "value": config["uuid"]},
+            "PROXYIP": {"type": "plain_text", "value": proxyip}}
 
 
 def cf_deploy(config, proxyip):
-    """Deploy the pool B front door to the user's Cloudflare account via
-    the Workers API; only called when the current landing host is dead or
-    nothing is deployed yet (redeploying often risks abuse enforcement).
-    The user supplies account id + API token once at install time; after
-    that everything is automatic."""
+    """Deploy the pool B front door as a Cloudflare Pages project.
+
+    Pages, not Workers: on fresh accounts the workers.dev channel can be
+    silently blocked (every request 1101, even a hello worker) while the
+    Pages channel works. Discipline is deploy once, change rarely:
+    UUID/PROXYIP are decided before deployment and set in one pass, and
+    this is only called when the landing host is dead or nothing is
+    deployed yet, subject to the throttle/cooldown in cf_sync. If the
+    project already exists with the same env, return its pages.dev host
+    without redeploying at all.
+
+    PROXYIP is a bare, dial-verified landing IP, never a pool domain:
+    a domain resolves to a rotating pool, so the real exit would be
+    unverified and could silently become datacenter or another country.
+    """
     account = config["cf_account_id"]
-    name = config.get("cf_pages_project") or "jiakuanyun-home"
+    name = config.get("cf_pages_project") or "home-relay"
+    base = f"/accounts/{account}/pages/projects"
+    project = None
+    try:
+        project = cf_api(config, "GET", f"{base}/{name}").get("result") or {}
+    except CfApiError as e:
+        if "HTTP 404" not in str(e):
+            raise
+    if project is None:
+        env = _cf_pages_env(config, proxyip)
+        deployment_config = {"env_vars": env,
+                             "compatibility_date": "2025-04-01",
+                             "compatibility_flags": ["nodejs_compat"]}
+        created = cf_api(config, "POST", base, {
+            "name": name, "production_branch": "main",
+            "deployment_configs": {"production": deployment_config,
+                                   "preview": deployment_config}})
+        project = created.get("result") or {}
+    else:
+        configs = project.get("deployment_configs") or {}
+        production = configs.get("production") or {}
+        env_vars = production.get("env_vars") or {}
+        current = {k: (v or {}).get("value") for k, v in env_vars.items()}
+        if current.get("UUID") == config["uuid"] and current.get("PROXYIP") == proxyip:
+            # Already deployed exactly as wanted; touching it again is
+            # pure risk, so just hand back the existing host.
+            return project.get("subdomain") or f"{name}.pages.dev"
+        merged = dict(env_vars)
+        merged.update(_cf_pages_env(config, proxyip))
+        deployment_config = {"env_vars": merged,
+                             "compatibility_date": "2025-04-01",
+                             "compatibility_flags": ["nodejs_compat"]}
+        cf_api(config, "PATCH", f"{base}/{name}", {
+            "deployment_configs": {"production": deployment_config,
+                                   "preview": deployment_config}})
     worker = (Path(__file__).parent / "cf-worker.js").read_bytes()
-    metadata = {"main_module": "worker.js", "compatibility_date": "2025-04-01",
-                "compatibility_flags": ["nodejs_compat"],
-                "bindings": [{"type": "plain_text", "name": "UUID",
-                              "text": config["uuid"]},
-                             {"type": "plain_text", "name": "PROXYIP",
-                              "text": proxyip}]}
-    boundary = "----jiakuanyun" + secrets.token_hex(8)
+    index = b"home-relay\n"
+    manifest = {"/index.html": hashlib.md5(index).hexdigest()}
+    boundary = "----pages" + secrets.token_hex(8)
     body = b""
+    # _worker.js must be its own multipart field (Pages advanced mode);
+    # putting it in the manifest serves it as a static file instead.
     for field, filename, ctype, content in (
-            ("metadata", None, "application/json", json.dumps(metadata).encode()),
-            ("worker.js", "worker.js", "application/javascript+module", worker)):
+            ("manifest", None, "application/json", json.dumps(manifest).encode()),
+            ("_worker.js", "_worker.js", "application/javascript+module", worker),
+            ("/index.html", "index.html", "text/html", index)):
         disp = f'form-data; name="{field}"'
         if filename:
             disp += f'; filename="{filename}"'
         body += (f"--{boundary}\r\nContent-Disposition: {disp}\r\n"
                  f"Content-Type: {ctype}\r\n\r\n").encode() + content + b"\r\n"
     body += f"--{boundary}--\r\n".encode()
-    cf_api(config, "PUT", f"/accounts/{account}/workers/scripts/{name}",
+    cf_api(config, "POST", f"{base}/{name}/deployments",
            raw=body, content_type=f"multipart/form-data; boundary={boundary}")
-    cf_api(config, "POST", f"/accounts/{account}/workers/scripts/{name}/subdomain",
-           {"enabled": True})
-    sub = cf_api(config, "GET", f"/accounts/{account}/workers/subdomain")
-    return f"{name}.{sub['result']['subdomain']}.workers.dev"
+    return project.get("subdomain") or f"{name}.pages.dev"
+
 
 def cf_sync(config, pool_state):
-    """Keep the front door pointed at a verified landing host."""
+    """Keep the front door pointed at a verified landing host.
+
+    Low-risk rules, in order: a live landing is never changed; without
+    credentials nothing is deployed; after a refused deployment no new
+    attempt is made for cf_block_cooldown_days; redeploys are at most
+    one per cf_redeploy_min_hours. A temporarily offline pool B node is
+    always preferred over risking the Cloudflare account.
+    """
     if not pool_b_enabled(config):
         return None
     nodes = pool_state.get("nodes") or []
     if not nodes:
+        pool_state["deploy_status"] = "no_nodes"
         return None
+    now = int(time.time())
     current = config.get("cf_proxyip") or ""
     alive = next((n for n in nodes if n["proxyip"] == current), None)
     if config.get("cf_pages_host") and alive:
+        pool_state["deploy_status"] = "alive"
         return alive
     if not (config.get("cf_account_id") and config.get("cf_api_token")):
+        pool_state["deploy_status"] = "no_credentials"
         return alive
-    best = nodes[0]
-    host = cf_deploy(config, best["proxyip"])
+    blocked_at = int(config.get("cf_blocked_at") or 0)
+    cooldown = int(config.get("cf_block_cooldown_days") or 7) * 86400
+    if blocked_at and now - blocked_at < cooldown:
+        pool_state["deploy_status"] = "blocked_cooldown"
+        pool_state["deploy_retry_after"] = blocked_at + cooldown
+        return None
+    deployed_at = int(config.get("cf_deployed_at") or 0)
+    min_interval = int(config.get("cf_redeploy_min_hours") or 24) * 3600
+    if deployed_at and now - deployed_at < min_interval:
+        pool_state["deploy_status"] = "throttled"
+        pool_state["deploy_retry_after"] = deployed_at + min_interval
+        return None
+    # Highest score first (consumer ISP, exit == landing, no proxy flag),
+    # lowest delay within that tier: the most stable landing available.
+    best = max(nodes, key=lambda n: (n.get("score", 0), -n.get("delay_ms", 999999)))
+    try:
+        host = cf_deploy(config, best["proxyip"])
+    except Exception as e:
+        # Refused or failed: stop. No retry loop, no replacement project
+        # in a burst; the account owner decides after the cooldown.
+        config["cf_blocked_at"] = now
+        save_json(CONFIG_PATH, config)
+        pool_state["deploy_status"] = "blocked"
+        pool_state["deploy_error"] = str(e)[:300]
+        pool_state["deploy_retry_after"] = now + cooldown
+        print("cf deploy refused, cooling down:", e, flush=True)
+        return None
     config["cf_pages_host"] = host
     config["cf_proxyip"] = best["proxyip"]
-    config["cf_deployed_at"] = int(time.time())
+    config["cf_deployed_at"] = now
+    config["cf_blocked_at"] = 0
     save_json(CONFIG_PATH, config)
+    pool_state["deploy_status"] = "deployed"
     return best
 
 
@@ -947,7 +1052,13 @@ def dashboard(config, state, is_admin):
             f"<b>{n.get('delay_ms','-')}ms</b></li>" for n in pool_nodes)
         live = bool(published and config.get("cf_pages_host")
                     and published.get("proxyip") == config.get("cf_proxyip"))
-        status = "在线" if live else "已挖到，待部署前台"
+        deploy_status = pool_state.get("deploy_status") or ""
+        status = "在线" if live else {
+            "throttled": "落地已失效，节流等待重部署",
+            "blocked": "部署被拒，冷却中",
+            "blocked_cooldown": "部署被拒，冷却中",
+            "no_credentials": "已挖到，未填 CF 账号",
+        }.get(deploy_status, "已挖到，待部署前台")
         cls = "ok" if live else "warn"
         cards.append(f"""<section class=card><div class=head><h2>☁️ CF借出口</h2>
         <span class="badge {cls}">{status}</span></div>
